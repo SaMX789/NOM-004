@@ -1,0 +1,88 @@
+-- WARNING: This schema is for context only and is not meant to be run.
+-- Table order and constraints may not be valid for execution.
+
+CREATE TABLE public.clientes (
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL,
+  logo_url text,
+  razon_social text NOT NULL,
+  domicilio text NOT NULL,
+  rfc character varying NOT NULL UNIQUE,
+  rama_industrial text NOT NULL,
+  num_trabajadores integer NOT NULL CHECK (num_trabajadores >= 0),
+  turnos_horarios text NOT NULL,
+  elaborado_por text,
+  especialista_ing text NOT NULL,
+  registro_stps character varying NOT NULL,
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  updated_at timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT clientes_pkey PRIMARY KEY (id)
+);
+CREATE TABLE public.evaluaciones_norma04 (
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
+  fk_cliente uuid NOT NULL,
+  titulo_proyecto text NOT NULL,
+  estado character varying DEFAULT 'En Borrador'::character varying CHECK (estado::text = ANY (ARRAY['En Borrador'::character varying, 'Analizando'::character varying, 'Completado'::character varying]::text[])),
+  estudio_json jsonb,
+  fecha_creacion timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT evaluaciones_norma04_pkey PRIMARY KEY (id),
+  CONSTRAINT evaluaciones_norma04_fk_cliente_fkey FOREIGN KEY (fk_cliente) REFERENCES public.clientes(id)
+);
+CREATE TABLE public.equipos (
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
+  fk_evaluacion uuid NOT NULL,
+  nombre_equipo text,
+  descripcion_equipo text,
+  identificador_imagen character varying NOT NULL,
+  fecha_insercion timestamp with time zone NOT NULL DEFAULT now(),
+  identificacion character varying,
+  area character varying,
+  CONSTRAINT equipos_pkey PRIMARY KEY (id),
+  CONSTRAINT equipos_fk_evaluacion_fkey FOREIGN KEY (fk_evaluacion) REFERENCES public.evaluaciones_norma04(id)
+);
+CREATE TABLE public.equipos_imagenes (
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
+  fk_equipo uuid NOT NULL,
+  nombre_archivo text NOT NULL,
+  url_publica text NOT NULL,
+  file_id text,
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  placa boolean DEFAULT false,
+  CONSTRAINT equipos_imagenes_pkey PRIMARY KEY (id),
+  CONSTRAINT equipos_imagenes_fk_equipo_fkey FOREIGN KEY (fk_equipo) REFERENCES public.equipos(id)
+);
+CREATE TABLE public.analisis_equipos (
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
+  fk_equipo uuid NOT NULL,
+  analysis jsonb NOT NULL,
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT analisis_equipos_pkey PRIMARY KEY (id),
+  CONSTRAINT analisis_equipos_fk_equipo_fkey FOREIGN KEY (fk_equipo) REFERENCES public.equipos(id)
+);
+CREATE TABLE public.historial_sincronizaciones (
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
+  fk_evaluacion uuid NOT NULL,
+  nombre_lote text,
+  estado character varying NOT NULL DEFAULT 'iniciado'::character varying CHECK (estado::text = ANY (ARRAY['iniciado'::character varying, 'procesando'::character varying, 'completado'::character varying, 'error'::character varying]::text[])),
+  total_archivos integer NOT NULL DEFAULT 0 CHECK (total_archivos >= 0),
+  archivos_procesados integer NOT NULL DEFAULT 0 CHECK (archivos_procesados >= 0),
+  detalles_error text,
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  updated_at timestamp with time zone NOT NULL DEFAULT now(),
+  fecha_finalizacion timestamp with time zone,
+  CONSTRAINT historial_sincronizaciones_pkey PRIMARY KEY (id),
+  CONSTRAINT historial_sincronizaciones_fk_evaluacion_fkey FOREIGN KEY (fk_evaluacion) REFERENCES public.evaluaciones_norma04(id)
+);
+CREATE TABLE public.archivos_sincronizacion (
+  id uuid NOT NULL DEFAULT gen_random_uuid(),
+  fk_sincronizacion uuid NOT NULL,
+  nombre_archivo text NOT NULL,
+  estado character varying NOT NULL DEFAULT 'pendiente'::character varying CHECK (estado::text = ANY (ARRAY['pendiente'::character varying, 'procesando'::character varying, 'completado'::character varying, 'error'::character varying]::text[])),
+  fk_imagen uuid,
+  detalles_error text,
+  created_at timestamp with time zone NOT NULL DEFAULT now(),
+  updated_at timestamp with time zone NOT NULL DEFAULT now(),
+  CONSTRAINT archivos_sincronizacion_pkey PRIMARY KEY (id),
+  CONSTRAINT archivos_sincronizacion_fk_sincronizacion_fkey FOREIGN KEY (fk_sincronizacion) REFERENCES public.historial_sincronizaciones(id),
+  CONSTRAINT archivos_sincronizacion_fk_imagen_fkey FOREIGN KEY (fk_imagen) REFERENCES public.equipos_imagenes(id)
+);

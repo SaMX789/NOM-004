@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { supabase } from '../services/supabaseClient';
+import NotificationToast, { useNotification } from '../components/NotificationToast';
 
 const DATOS_CONSULTORIA = "AS CONSULTORIA INTEGRAL Paseo de los cafetos 2830 Fraccionamiento C.P. 45188 Tabachines Zapopan Jalisco México";
 
@@ -330,7 +331,7 @@ function DashboardClientes({
  * Vista secundaria: Formulario de cliente
  * ============================================================ */
 
-function FormularioCliente({ clienteInicial, guardando, errorServidor, onCancelar, onGuardar }) {
+function FormularioCliente({ clienteInicial, guardando, errorServidor, onCancelar, onGuardar, onNotificar }) {
   const esEdicion = Boolean(clienteInicial);
 
   const [formData, setFormData] = useState(() => ({
@@ -360,7 +361,7 @@ function FormularioCliente({ clienteInicial, guardando, errorServidor, onCancela
     if (!file) return;
 
     if (file.size > MAX_LOGO_BYTES) {
-      alert('El archivo es demasiado grande. Por favor selecciona un logotipo menor a 2MB.');
+      onNotificar?.('El archivo es demasiado grande. Por favor selecciona un logotipo menor a 2MB.', 'error');
       return;
     }
 
@@ -722,6 +723,7 @@ export default function Formulario() {
 
   const [anadiendoA, setAnadiendoA] = useState(null); // id del cliente al que se le crea un estudio
   const [errorAccion, setErrorAccion] = useState(null);
+  const { toast, showToast, closeToast } = useNotification();
 
   // Carga clientes del usuario autenticado + sus estudios (relación evaluaciones_norma04.fk_cliente)
   useEffect(() => {
@@ -816,10 +818,13 @@ export default function Formulario() {
       }
 
       volverAlDashboard();
+      showToast(clienteEnEdicion ? 'Cliente actualizado correctamente.' : 'Cliente registrado correctamente.', 'success');
       recargar();
     } catch (error) {
       console.error('Error al guardar el cliente:', error);
-      setErrorGuardado(mensajeError(error));
+      const msg = mensajeError(error);
+      setErrorGuardado(msg);
+      showToast(msg, 'error');
       window.scrollTo({ top: 0, behavior: 'smooth' });
     } finally {
       setGuardando(false);
@@ -834,6 +839,7 @@ export default function Formulario() {
     const tituloLimpio = titulo.trim();
     if (!tituloLimpio) {
       setErrorAccion('El título del proyecto no puede estar vacío.');
+      showToast('El título del proyecto no puede estar vacío.', 'warning');
       return;
     }
 
@@ -846,10 +852,13 @@ export default function Formulario() {
         .insert({ fk_cliente: cliente.id, titulo_proyecto: tituloLimpio, estado: 'En Borrador' });
       if (error) throw error;
 
+      showToast(`Estudio "${tituloLimpio}" creado.`, 'success');
       recargar();
     } catch (error) {
       console.error('Error al crear el estudio:', error);
-      setErrorAccion(`No se pudo crear el estudio: ${mensajeError(error)}`);
+      const msg = `No se pudo crear el estudio: ${mensajeError(error)}`;
+      setErrorAccion(msg);
+      showToast(msg, 'error');
     } finally {
       setAnadiendoA(null);
     }
@@ -890,30 +899,37 @@ export default function Formulario() {
 
   if (vista === 'formulario') {
     return (
-      <FormularioCliente
-        key={clienteEnEdicion?.id ?? 'nuevo'}
-        clienteInicial={clienteEnEdicion}
-        guardando={guardando}
-        errorServidor={errorGuardado}
-        onCancelar={volverAlDashboard}
-        onGuardar={guardarCliente}
-      />
+      <>
+        <NotificationToast toast={toast} onClose={closeToast} />
+        <FormularioCliente
+          key={clienteEnEdicion?.id ?? 'nuevo'}
+          clienteInicial={clienteEnEdicion}
+          guardando={guardando}
+          errorServidor={errorGuardado}
+          onCancelar={volverAlDashboard}
+          onGuardar={guardarCliente}
+          onNotificar={showToast}
+        />
+      </>
     );
   }
 
   return (
-    <DashboardClientes
-      clientes={clientes}
-      loading={loading}
-      errorCarga={errorCarga}
-      errorAccion={errorAccion}
-      anadiendoA={anadiendoA}
-      onNuevo={abrirNuevo}
-      onEditar={abrirEdicion}
-      onEntrarEstudio={entrarAEstudio}
-      onAnadirEstudio={anadirEstudio}
-      onReintentar={recargar}
-      onCerrarErrorAccion={() => setErrorAccion(null)}
-    />
+    <>
+      <NotificationToast toast={toast} onClose={closeToast} />
+      <DashboardClientes
+        clientes={clientes}
+        loading={loading}
+        errorCarga={errorCarga}
+        errorAccion={errorAccion}
+        anadiendoA={anadiendoA}
+        onNuevo={abrirNuevo}
+        onEditar={abrirEdicion}
+        onEntrarEstudio={entrarAEstudio}
+        onAnadirEstudio={anadirEstudio}
+        onReintentar={recargar}
+        onCerrarErrorAccion={() => setErrorAccion(null)}
+      />
+    </>
   );
 }

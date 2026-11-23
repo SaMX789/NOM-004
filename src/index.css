@@ -4,3 +4,12 @@
   --font-title: "Barlow", sans-serif;
   --font-body: "Inter", sans-serif;
 }
+
+@keyframes toast-shrink {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}

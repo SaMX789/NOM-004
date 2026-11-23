@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { comprimirImagen } from '../utils/imageCompressor';
 import {
@@ -8,13 +8,12 @@ import {
   registrarConIA
 } from '../services/equiposService';
 import { useAuth } from '../context/AuthContext';
+import NotificationToast, { useNotification } from '../components/NotificationToast';
 
 const MIN_IMAGENES = 1;
 const MAX_IMAGENES = 2;
 
 const ENLACE_DRIVE_REGEX = /^https:\/\/(drive|docs)\.google\.com\/(drive\/(u\/\d+\/)?folders\/|folders\/|file\/d\/|open\?id=)[\w-]+/i;
-
-const TOAST_OCULTO = { show: false, message: '', type: 'success' };
 
 const TEXTO_FASE = {
   [FASES.SUBIENDO]: 'Subiendo imágenes...',
@@ -42,20 +41,9 @@ export default function Analisisdatos() {
   const [fase, setFase] = useState(null); // null | 'subiendo' | 'analizando' | 'guardando'
   const [errorRegistro, setErrorRegistro] = useState(null);
   const [ultimoRegistro, setUltimoRegistro] = useState(null); // { nombre, modo } tras un registro exitoso
-  const [toast, setToast] = useState(TOAST_OCULTO);
+  const { toast, showToast, closeToast } = useNotification();
 
   const isBusy = fase !== null;
-
-  const showToast = (message, type = 'success') => {
-    setToast({ show: true, message, type });
-  };
-
-  // Oculta el toast 4.5 s después de mostrarse (se reinicia si llega otro mensaje)
-  useEffect(() => {
-    if (!toast.show) return;
-    const timer = setTimeout(() => setToast(TOAST_OCULTO), 4500);
-    return () => clearTimeout(timer);
-  }, [toast]);
 
   const handleNombreChange = (e) => {
     setNombre(e.target.value);
@@ -216,15 +204,6 @@ export default function Analisisdatos() {
     showToast('Enlace válido. La importación desde Drive estará disponible pronto.', 'info');
   };
 
-  const toastBgClass =
-    toast.type === 'error'
-      ? 'bg-red-600'
-      : toast.type === 'warning'
-        ? 'bg-amber-600'
-        : toast.type === 'info'
-          ? 'bg-[#002060]'
-          : 'bg-emerald-600';
-
   // Estilos "glass" reutilizables
   const glassCard =
     'rounded-3xl border border-white/60 bg-white/55 backdrop-blur-xl shadow-[0_8px_32px_rgba(0,32,96,0.08)]';
@@ -238,7 +217,12 @@ export default function Analisisdatos() {
   ];
 
   const ranurasVacias = Math.max(0, MAX_IMAGENES - imagenesCargadas.length);
-  const etiquetasRanura = ['Vista general', 'Detalle'];
+  const etiquetasRanura = ['Foto del equipo', 'Foto de la placa'];
+  const subtitulosRanura = ['Vista general de la máquina', 'Placa de datos técnicos'];
+  const iconosRanura = [
+    'M6.827 6.175A2.31 2.31 0 015.186 7.23c-.38.054-.757.112-1.134.175C2.999 7.58 2.25 8.507 2.25 9.574V18a2.25 2.25 0 002.25 2.25h15A2.25 2.25 0 0021.75 18V9.574c0-1.067-.75-1.994-1.802-2.169a47.865 47.865 0 00-1.134-.175 2.31 2.31 0 01-1.64-1.055l-.822-1.316a2.192 2.192 0 00-1.736-1.039 48.774 48.774 0 00-5.232 0 2.192 2.192 0 00-1.736 1.039l-.821 1.316zM16.5 12.75a4.5 4.5 0 11-9 0 4.5 4.5 0 019 0z',
+    'M3.75 4.875c0-.621.504-1.125 1.125-1.125h14.25c.621 0 1.125.504 1.125 1.125v14.25c0 .621-.504 1.125-1.125 1.125H4.875A1.125 1.125 0 013.75 19.125V4.875zM7.5 8.25h9m-9 3.75h9m-9 3.75h5.25'
+  ];
 
   return (
     <div className="relative isolate overflow-hidden font-body text-slate-800">
@@ -251,15 +235,7 @@ export default function Analisisdatos() {
 
       <div className="max-w-5xl mx-auto px-4 py-10">
 
-        {toast.show && (
-          <div className={`fixed top-5 right-5 z-50 max-w-md px-6 py-4 rounded-xl shadow-2xl text-white font-bold transition-all flex items-center gap-3 ${toastBgClass}`}>
-            <Icon
-              className="w-5 h-5 shrink-0"
-              d={toast.type === 'success' ? 'M4.5 12.75l6 6 9-13.5' : toast.type === 'info' ? 'M11.25 11.25l.041-.02a.75.75 0 011.063.852l-.708 2.836a.75.75 0 001.063.853l.041-.021M21 12a9 9 0 11-18 0 9 9 0 0118 0zm-9-3.75h.008v.008H12V8.25z' : 'M12 9v3.75m0 3.75h.008M10.29 3.86L1.82 18a2 2 0 001.71 3h16.94a2 2 0 001.71-3L13.71 3.86a2 2 0 00-3.42 0z'}
-            />
-            <span>{toast.message}</span>
-          </div>
-        )}
+        <NotificationToast toast={toast} onClose={closeToast} />
 
         {isBusy && (
           <div className="fixed inset-0 bg-slate-900/50 backdrop-blur-md z-50 flex items-center justify-center">
@@ -451,17 +427,17 @@ export default function Analisisdatos() {
                   return (
                     <label
                       key={`vacia-${indice}`}
-                      className={`aspect-[4/3] rounded-2xl border-2 border-dashed flex flex-col items-center justify-center gap-2 text-center transition ${
+                      className={`aspect-[4/3] rounded-2xl border-2 border-dashed flex flex-col items-center justify-center gap-2 px-4 text-center transition ${
                         isBusy
                           ? 'border-slate-200 bg-white/30 text-slate-300 cursor-not-allowed'
                           : 'border-[#002060]/25 bg-white/40 text-[#002060]/60 cursor-pointer hover:border-[#002060]/60 hover:bg-white/70 hover:text-[#002060]'
                       }`}
                     >
                       <span className="w-11 h-11 rounded-full bg-[#002060]/10 flex items-center justify-center">
-                        <Icon className="w-6 h-6" d="M12 4.5v15m7.5-7.5h-15" />
+                        <Icon className="w-6 h-6" d={iconosRanura[indice]} />
                       </span>
                       <span className="text-xs font-bold">{etiquetasRanura[indice]}</span>
-                      <span className="text-[10px] font-medium opacity-70">{indice === 0 ? 'Requerida' : 'Opcional'}</span>
+                      <span className="text-[10px] font-medium opacity-75">{subtitulosRanura[indice]}</span>
                       <input
                         type="file"
                         multiple
@@ -493,46 +469,7 @@ export default function Analisisdatos() {
               </div>
             </section>
 
-            {/* 2. REFERENCIA (OPCIONAL) */}
-            <section className={`${glassCard} p-6`}>
-              <h2 className="flex items-center gap-2.5 font-title text-lg font-black text-[#002060] uppercase tracking-wide mb-5">
-                <Icon className="w-6 h-6 text-[#002060]/70" d="M9.568 3H5.25A2.25 2.25 0 003 5.25v4.318c0 .597.237 1.17.659 1.591l9.581 9.581c.699.699 1.78.872 2.607.33a18.095 18.095 0 005.223-5.223c.542-.827.369-1.908-.33-2.607L11.16 3.66A2.25 2.25 0 009.568 3zM6 6h.008v.008H6V6z" />
-                Referencia
-                <span className="text-[11px] font-semibold text-slate-400 normal-case tracking-normal">opcional</span>
-              </h2>
-
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                <div className="relative">
-                  <label htmlFor="identificacion" className="sr-only">Identificación</label>
-                  <Icon className="w-5 h-5 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" d="M9.568 3H5.25A2.25 2.25 0 003 5.25v4.318c0 .597.237 1.17.659 1.591l9.581 9.581c.699.699 1.78.872 2.607.33a18.095 18.095 0 005.223-5.223c.542-.827.369-1.908-.33-2.607L11.16 3.66A2.25 2.25 0 009.568 3zM6 6h.008v.008H6V6z" />
-                  <input
-                    id="identificacion"
-                    type="text"
-                    value={identificacion}
-                    onChange={(e) => setIdentificacion(e.target.value)}
-                    disabled={isBusy}
-                    placeholder="Identificación (Opcional)"
-                    className={`${glassInput} pl-11 pr-4`}
-                  />
-                </div>
-
-                <div className="relative">
-                  <label htmlFor="departamento" className="sr-only">Área</label>
-                  <Icon className="w-5 h-5 absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" d="M15 10.5a3 3 0 11-6 0 3 3 0 016 0zM19.5 10.5c0 7.142-7.5 11.25-7.5 11.25S4.5 17.642 4.5 10.5a7.5 7.5 0 1115 0z" />
-                  <input
-                    id="departamento"
-                    type="text"
-                    value={departamento}
-                    onChange={(e) => setDepartamento(e.target.value)}
-                    disabled={isBusy}
-                    placeholder="Área (Opcional)"
-                    className={`${glassInput} pl-11 pr-4`}
-                  />
-                </div>
-              </div>
-            </section>
-
-            {/* 3. NOMBRE Y DESCRIPCIÓN */}
+            {/* 2. NOMBRE Y DESCRIPCIÓN */}
             <section className={`${glassCard} p-6`}>
               <h2 className="flex items-center gap-2.5 font-title text-lg font-black text-[#002060] uppercase tracking-wide mb-5">
                 <Icon className="w-6 h-6 text-[#002060]/70" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L10.582 16.07a4.5 4.5 0 01-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 011.13-1.897l8.932-8.931z" />
