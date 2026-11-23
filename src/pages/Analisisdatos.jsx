@@ -3,27 +3,47 @@ import { Link } from 'react-router-dom';
 import { comprimirImagen } from '../utils/imageCompressor';
 import {
   FASES,
-  guardarBorrador,
   obtenerProyectoActivo,
   registrarConIA
 } from '../services/equiposService';
 import { useAuth } from '../context/AuthContext';
 import NotificationToast, { useNotification } from '../components/NotificationToast';
 
-const MIN_IMAGENES = 1;
-const MAX_IMAGENES = 2;
-
 const ENLACE_DRIVE_REGEX = /^https:\/\/(drive|docs)\.google\.com\/(drive\/(u\/\d+\/)?folders\/|folders\/|file\/d\/|open\?id=)[\w-]+/i;
 
 const TEXTO_FASE = {
   [FASES.SUBIENDO]: 'Subiendo imágenes...',
-  [FASES.ANALIZANDO]: 'Analizando con IA...',
-  [FASES.GUARDANDO]: 'Guardando equipo...'
+  [FASES.ANALIZANDO]: 'Analizando equipo y estudio NOM-004 con IA...',
+  [FASES.GUARDANDO]: 'Guardando en Completados...'
 };
+
+const RANURAS = [
+  {
+    key: 'equipo',
+    titulo: 'Foto del equipo',
+    subtitulo: 'Vista general de la máquina',
+    icono:
+      'M6.827 6.175A2.31 2.31 0 015.186 7.23c-.38.054-.757.112-1.134.175C2.999 7.58 2.25 8.507 2.25 9.574V18a2.25 2.25 0 002.25 2.25h15A2.25 2.25 0 0021.75 18V9.574c0-1.067-.75-1.994-1.802-2.169a47.865 47.865 0 00-1.134-.175 2.31 2.31 0 01-1.64-1.055l-.822-1.316a2.192 2.192 0 00-1.736-1.039 48.774 48.774 0 00-5.232 0 2.192 2.192 0 00-1.736 1.039l-.821 1.316zM16.5 12.75a4.5 4.5 0 11-9 0 4.5 4.5 0 019 0z'
+  },
+  {
+    key: 'placa',
+    titulo: 'Foto de la placa',
+    subtitulo: 'Placa de datos técnicos',
+    icono:
+      'M3.75 4.875c0-.621.504-1.125 1.125-1.125h14.25c.621 0 1.125.504 1.125 1.125v14.25c0 .621-.504 1.125-1.125 1.125H4.875A1.125 1.125 0 013.75 19.125V4.875zM7.5 8.25h9m-9 3.75h9m-9 3.75h5.25'
+  }
+];
 
 const liberarPreview = (img) => {
   if (img?.preview?.startsWith('blob:')) URL.revokeObjectURL(img.preview);
 };
+
+const crearItemRanura = (archivo, nombreOriginal, slotIndex) => ({
+  id: `slot_${slotIndex}_${archivo.lastModified || 0}`,
+  name: archivo.name || nombreOriginal,
+  file: archivo,
+  preview: URL.createObjectURL(archivo)
+});
 
 export default function Analisisdatos() {
   const { userId } = useAuth();
@@ -33,17 +53,17 @@ export default function Analisisdatos() {
 
   const [nombre, setNombre] = useState('');
   const [descripcion, setDescripcion] = useState('');
-  const [identificacion, setIdentificacion] = useState('');
-  const [departamento, setDepartamento] = useState('');
-  const [imagenesCargadas, setImagenesCargadas] = useState([]);
+  // Dos ranuras independientes: [0] = Foto del equipo, [1] = Foto de la placa (se pueden llenar en cualquier orden)
+  const [ranurasImagen, setRanurasImagen] = useState([null, null]);
   const [driveLink, setDriveLink] = useState('');
 
   const [fase, setFase] = useState(null); // null | 'subiendo' | 'analizando' | 'guardando'
   const [errorRegistro, setErrorRegistro] = useState(null);
-  const [ultimoRegistro, setUltimoRegistro] = useState(null); // { nombre, modo } tras un registro exitoso
+  const [ultimoRegistro, setUltimoRegistro] = useState(null); // { nombre } tras un análisis exitoso
   const { toast, showToast, closeToast } = useNotification();
 
   const isBusy = fase !== null;
+  const imagenesActivas = ranurasImagen.filter(Boolean);
 
   const handleNombreChange = (e) => {
     setNombre(e.target.value);
@@ -55,127 +75,110 @@ export default function Analisisdatos() {
     setUltimoRegistro(null);
   };
 
-  const handleImagenesChange = async (e) => {
+  // Permite subir imagen en la ranura 0 (equipo) o en la ranura 1 (placa) en cualquier orden
+  const handleSlotChange = async (slotIndex, e) => {
     const files = Array.from(e.target.files);
     e.target.value = '';
     if (files.length === 0) return;
 
-    const espacioDisponible = MAX_IMAGENES - imagenesCargadas.length;
-    if (espacioDisponible <= 0) {
-      showToast(`Ya alcanzaste el límite máximo de ${MAX_IMAGENES} imágenes por equipo.`, 'error');
-      return;
-    }
-
-    // Validación flexible de formatos
-    let imagenesValidas = files.filter(file => {
+    const imagenesValidas = files.filter((file) => {
       const type = file.type ? file.type.toLowerCase() : '';
       const name = file.name ? file.name.toLowerCase() : '';
-      return type.startsWith('image/jpeg') ||
-             type.startsWith('image/png') ||
-             type.startsWith('image/jpg') ||
-             /\.(jpg|jpeg|png)$/i.test(name);
+      return (
+        type.startsWith('image/jpeg') ||
+        type.startsWith('image/png') ||
+        type.startsWith('image/jpg') ||
+        /\.(jpg|jpeg|png)$/i.test(name)
+      );
     });
 
     if (imagenesValidas.length < files.length) {
-      showToast('Algunos archivos se ignoraron. Solo se permiten formatos JPG, JPEG o PNG.', 'error');
+      showToast('Solo se permiten formatos JPG, JPEG o PNG.', 'error');
     }
     if (imagenesValidas.length === 0) return;
 
-    if (imagenesValidas.length > espacioDisponible) {
-      showToast(`Solo se procesarán las primeras ${espacioDisponible} foto(s) para no exceder el máximo de ${MAX_IMAGENES}.`, 'error');
-      imagenesValidas = imagenesValidas.slice(0, espacioDisponible);
-    }
+    try {
+      const archivo1 = await comprimirImagen(imagenesValidas[0]);
+      const item1 = crearItemRanura(archivo1, imagenesValidas[0].name, slotIndex);
 
-    const nuevasImagenes = [];
-    for (const file of imagenesValidas) {
-      try {
-        const compressedFile = await comprimirImagen(file);
-        nuevasImagenes.push({
-          id: 'img_' + Date.now() + '_' + Math.random().toString(36).substring(2, 5),
-          name: compressedFile.name || file.name,
-          file: compressedFile,
-          preview: URL.createObjectURL(compressedFile)
-        });
-      } catch (error) {
-        console.error('Error al comprimir la imagen:', error);
-        showToast(`Error al procesar "${file.name}"`, 'error');
+      // Si el usuario seleccionó 2 fotos de golpe y la otra ranura está vacía, llenamos ambas
+      let item2 = null;
+      const otraRanura = slotIndex === 0 ? 1 : 0;
+      if (imagenesValidas.length > 1 && !ranurasImagen[otraRanura]) {
+        const archivo2 = await comprimirImagen(imagenesValidas[1]);
+        item2 = crearItemRanura(archivo2, imagenesValidas[1].name, otraRanura);
       }
-    }
 
-    setImagenesCargadas(prev => [...prev, ...nuevasImagenes]);
-    if (nuevasImagenes.length > 0) {
+      setRanurasImagen((prev) => {
+        const copia = [...prev];
+        liberarPreview(copia[slotIndex]);
+        copia[slotIndex] = item1;
+        if (item2) {
+          liberarPreview(copia[otraRanura]);
+          copia[otraRanura] = item2;
+        }
+        return copia;
+      });
+
       setUltimoRegistro(null);
-      showToast(`${nuevasImagenes.length} imagen(es) comprimida(s) (≤ 500 KB)`, 'success');
+      showToast(
+        item2 ? '2 imágenes optimizadas (≤ 500 KB)' : `${RANURAS[slotIndex].titulo} cargada (≤ 500 KB)`,
+        'success'
+      );
+    } catch (error) {
+      console.error('Error al comprimir la imagen:', error);
+      showToast('Error al procesar la imagen seleccionada.', 'error');
     }
   };
 
-  const removeImagen = (id) => {
-    setImagenesCargadas(prev => {
-      liberarPreview(prev.find(img => img.id === id));
-      return prev.filter(img => img.id !== id);
+  const removeSlotImagen = (slotIndex) => {
+    setRanurasImagen((prev) => {
+      const copia = [...prev];
+      liberarPreview(copia[slotIndex]);
+      copia[slotIndex] = null;
+      return copia;
     });
   };
 
   const handleLimpiarFormulario = () => {
-    imagenesCargadas.forEach(liberarPreview);
+    ranurasImagen.forEach(liberarPreview);
     setNombre('');
     setDescripcion('');
-    setIdentificacion('');
-    setDepartamento('');
-    setImagenesCargadas([]);
+    setRanurasImagen([null, null]);
     setErrorRegistro(null);
     setUltimoRegistro(null);
     showToast('Formulario listo para un nuevo equipo', 'success');
   };
 
-  // Validaciones de cada flujo
-  const hayFotos = imagenesCargadas.length >= MIN_IMAGENES;
+  const hayFotos = imagenesActivas.length >= 1;
   const tieneNombre = nombre.trim().length > 0;
   const tieneDescripcion = descripcion.trim().length > 0;
-
   const puedeAnalizarConIA = Boolean(proyecto) && hayFotos && !isBusy;
-  const puedeGuardarBorrador = puedeAnalizarConIA && tieneNombre && tieneDescripcion;
 
-  const faltantesBorrador = [
-    !hayFotos && 'fotos',
-    !tieneNombre && 'nombre',
-    !tieneDescripcion && 'descripción'
-  ].filter(Boolean);
+  // Sube las 1 o 2 fotos -> n8n extrae nombre (de placa o foto), descripción corta y estudio NOM-004 -> guarda directo en Completados
+  const handleAnalizarConIA = async () => {
+    if (!puedeAnalizarConIA) return;
 
-  // Ejecuta un flujo de registro (con IA o manual) con manejo común de fases, errores y reinicio
-  const ejecutarRegistro = async (flujo, modo) => {
     setErrorRegistro(null);
     setFase(FASES.SUBIENDO);
 
     try {
-      const resultado = await flujo({
-        archivos: imagenesCargadas.map(img => img.file),
+      const resultado = await registrarConIA({
+        archivos: imagenesActivas.map((img) => img.file),
         userId,
         fkEvaluacion: proyecto.evaluacion_id,
         nombre,
         descripcion,
-        identificacion,
-        departamento,
         onFase: setFase
       });
 
-      // Éxito: reinicia el formulario (Mis Equipos lee de Supabase cada vez que se abre)
-      imagenesCargadas.forEach(liberarPreview);
-      setImagenesCargadas([]);
+      ranurasImagen.forEach(liberarPreview);
+      setRanurasImagen([null, null]);
       setNombre('');
       setDescripcion('');
-      setIdentificacion('');
-      setDepartamento('');
-      setUltimoRegistro({ nombre: resultado.nombre, modo });
-      showToast(
-        modo === 'ia'
-          ? 'Equipo analizado con IA y registrado.'
-          : 'Borrador guardado correctamente.',
-        'success'
-      );
+      setUltimoRegistro({ nombre: resultado.nombre });
+      showToast(`"${resultado.nombre}" analizado y guardado en Completados.`, 'success');
     } catch (error) {
-      // Error: el servicio ya borró del bucket los archivos de esta operación.
-      // Se conserva lo escrito y las fotos seleccionadas para reintentar.
       console.error('Error en el registro del equipo:', error);
       setErrorRegistro(error.message || 'Ocurrió un error inesperado.');
       showToast(error.message || 'Ocurrió un error inesperado.', 'error');
@@ -184,17 +187,6 @@ export default function Analisisdatos() {
     }
   };
 
-  const handleAnalizarConIA = () => {
-    if (!puedeAnalizarConIA) return;
-    ejecutarRegistro(registrarConIA, 'ia');
-  };
-
-  const handleGuardarBorrador = () => {
-    if (!puedeGuardarBorrador) return;
-    ejecutarRegistro(guardarBorrador, 'manual');
-  };
-
-  // Importación masiva desde Drive: por ahora solo valida el enlace (la lógica de importación aún no está conectada)
   const handleImportarDrive = (e) => {
     e.preventDefault();
     if (!ENLACE_DRIVE_REGEX.test(driveLink.trim())) {
@@ -212,22 +204,14 @@ export default function Analisisdatos() {
 
   const pasos = [
     { label: 'Fotos', hecho: hayFotos },
-    { label: 'Datos', hecho: tieneNombre && tieneDescripcion },
-    { label: 'Guardado', hecho: Boolean(ultimoRegistro) }
-  ];
-
-  const ranurasVacias = Math.max(0, MAX_IMAGENES - imagenesCargadas.length);
-  const etiquetasRanura = ['Foto del equipo', 'Foto de la placa'];
-  const subtitulosRanura = ['Vista general de la máquina', 'Placa de datos técnicos'];
-  const iconosRanura = [
-    'M6.827 6.175A2.31 2.31 0 015.186 7.23c-.38.054-.757.112-1.134.175C2.999 7.58 2.25 8.507 2.25 9.574V18a2.25 2.25 0 002.25 2.25h15A2.25 2.25 0 0021.75 18V9.574c0-1.067-.75-1.994-1.802-2.169a47.865 47.865 0 00-1.134-.175 2.31 2.31 0 01-1.64-1.055l-.822-1.316a2.192 2.192 0 00-1.736-1.039 48.774 48.774 0 00-5.232 0 2.192 2.192 0 00-1.736 1.039l-.821 1.316zM16.5 12.75a4.5 4.5 0 11-9 0 4.5 4.5 0 019 0z',
-    'M3.75 4.875c0-.621.504-1.125 1.125-1.125h14.25c.621 0 1.125.504 1.125 1.125v14.25c0 .621-.504 1.125-1.125 1.125H4.875A1.125 1.125 0 013.75 19.125V4.875zM7.5 8.25h9m-9 3.75h9m-9 3.75h5.25'
+    { label: 'Datos (Opc.)', hecho: tieneNombre || tieneDescripcion },
+    { label: 'Completado', hecho: Boolean(ultimoRegistro) }
   ];
 
   return (
     <div className="relative isolate overflow-hidden font-body text-slate-800">
 
-      {/* Fondo decorativo para que las superficies translúcidas tengan algo que difuminar */}
+      {/* Fondo decorativo para superficies translúcidas */}
       <div aria-hidden="true" className="absolute inset-0 -z-10 bg-linear-to-br from-slate-50 via-blue-50/70 to-indigo-100/60" />
       <div aria-hidden="true" className="absolute -top-24 -left-24 -z-10 w-96 h-96 rounded-full bg-[#002060]/15 blur-3xl" />
       <div aria-hidden="true" className="absolute top-1/3 -right-28 -z-10 w-[28rem] h-[28rem] rounded-full bg-sky-400/25 blur-3xl" />
@@ -251,7 +235,7 @@ export default function Analisisdatos() {
           <div aria-hidden="true" className="absolute -right-10 -top-10 w-48 h-48 rounded-full bg-white/10 blur-2xl" />
           <div className="relative flex flex-col md:flex-row md:items-center md:justify-between gap-6">
             <div>
-              <p className="text-blue-200 text-[11px] font-bold uppercase tracking-widest mb-1">Fase 1 · Pre-análisis</p>
+              <p className="text-blue-200 text-[11px] font-bold uppercase tracking-widest mb-1">Análisis Directo NOM-004</p>
               <h1 className="font-title text-3xl md:text-4xl font-black uppercase tracking-wide">Registro de Equipo</h1>
               <p className="text-blue-100/80 text-sm mt-1">
                 {proyecto ? (
@@ -260,7 +244,7 @@ export default function Analisisdatos() {
                     {proyecto.razon_social ? ` · ${proyecto.razon_social}` : ''}
                   </>
                 ) : (
-                  'Sube las fotos y la IA identifica el equipo.'
+                  'Sube la foto del equipo y/o su placa: la IA genera el estudio y lo guarda en Completados.'
                 )}
               </p>
             </div>
@@ -287,7 +271,7 @@ export default function Analisisdatos() {
           </div>
         </header>
 
-        {/* Sin estudio activo: no hay fk_evaluacion con el cual guardar */}
+        {/* Sin estudio activo */}
         {!proyecto && (
           <section className={`${glassCard} p-8 text-center mb-6`}>
             <p className="font-title text-xl font-black text-[#002060] uppercase mb-1">No hay un estudio activo</p>
@@ -301,18 +285,17 @@ export default function Analisisdatos() {
           </section>
         )}
 
-        {/* Resultado del último registro */}
+        {/* Resultado del último análisis completado */}
         {ultimoRegistro && (
           <div className="mb-6 flex flex-wrap items-center justify-between gap-3 px-5 py-4 rounded-2xl bg-emerald-100/60 backdrop-blur border border-emerald-300/50 text-emerald-900">
             <div className="flex items-center gap-3 min-w-0">
               <Icon className="w-5 h-5 text-emerald-600 shrink-0" strokeWidth={2.5} d="M4.5 12.75l6 6 9-13.5" />
               <p className="text-sm font-medium truncate">
-                {ultimoRegistro.modo === 'ia' ? 'Registrado con IA' : 'Borrador guardado'}:{' '}
-                <span className="font-bold">{ultimoRegistro.nombre}</span>
+                Guardado en Completados: <span className="font-bold">{ultimoRegistro.nombre}</span>
               </p>
             </div>
             <Link to="/mis-equipos" className="text-sm font-bold text-emerald-800 underline hover:text-emerald-950 whitespace-nowrap">
-              Ver en Mis equipos
+              Ver estudio en Mis equipos
             </Link>
           </div>
         )}
@@ -379,19 +362,19 @@ export default function Analisisdatos() {
           <span className="flex-1 h-px bg-linear-to-l from-transparent via-slate-300/70 to-slate-300/70" />
         </div>
 
-        {/* ZONA B · REGISTRO 1 POR 1 */}
+        {/* ZONA B · REGISTRO 1 POR 1 (PASA DIRECTO A COMPLETADOS) */}
         <div className="rounded-[2rem] border border-white/60 bg-white/25 backdrop-blur-sm p-4 md:p-5">
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mb-4 px-1">
             <span className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-widest text-[#002060] bg-[#002060]/10 border border-[#002060]/15 px-3 py-1 rounded-full">
               <Icon className="w-3.5 h-3.5" strokeWidth={2.25} d="M6.827 6.175A2.31 2.31 0 015.186 7.23c-.38.054-.757.112-1.134.175C2.999 7.58 2.25 8.507 2.25 9.574V18a2.25 2.25 0 002.25 2.25h15A2.25 2.25 0 0021.75 18V9.574c0-1.067-.75-1.994-1.802-2.169a47.865 47.865 0 00-1.134-.175 2.31 2.31 0 01-1.64-1.055l-.822-1.316a2.192 2.192 0 00-1.736-1.039 48.774 48.774 0 00-5.232 0 2.192 2.192 0 00-1.736 1.039l-.821 1.316zM16.5 12.75a4.5 4.5 0 11-9 0 4.5 4.5 0 019 0z" />
               1 por 1
             </span>
-            <span className="text-xs text-slate-500">Un equipo a la vez</span>
+            <span className="text-xs text-slate-500">Se analiza con IA y pasa directo a Completados</span>
           </div>
 
           <div className="space-y-5">
 
-            {/* 1. FOTOS + ANALIZAR CON IA */}
+            {/* 1. FOTOS (EQUIPO Y PLACA EN CUALQUIER ORDEN) + ANALIZAR CON IA */}
             <section className={`${glassCard} p-6`}>
               <div className="flex items-center justify-between gap-3 mb-5">
                 <h2 className="flex items-center gap-2.5 font-title text-lg font-black text-[#002060] uppercase tracking-wide">
@@ -399,34 +382,39 @@ export default function Analisisdatos() {
                   Fotos <span className="text-red-500">*</span>
                 </h2>
                 <span className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-[#002060]/10 text-[#002060]">
-                  {imagenesCargadas.length}/{MAX_IMAGENES}
+                  {imagenesActivas.length}/2
                 </span>
               </div>
 
               <div className="grid grid-cols-2 gap-4">
-                {imagenesCargadas.map((img, i) => (
-                  <div key={img.id} className="relative group aspect-[4/3] rounded-2xl overflow-hidden border border-white/70 bg-slate-100/60 shadow-sm">
-                    <img src={img.preview} alt={img.name} className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" />
-                    <div className="absolute inset-x-0 bottom-0 p-2.5 bg-linear-to-t from-slate-900/60 to-transparent">
-                      <span className="text-[11px] font-semibold text-white">{etiquetasRanura[i]}</span>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => removeImagen(img.id)}
-                      disabled={isBusy}
-                      className="absolute top-2 right-2 w-7 h-7 rounded-full bg-white/80 backdrop-blur text-slate-700 hover:bg-red-600 hover:text-white flex items-center justify-center shadow transition"
-                      aria-label={`Quitar ${img.name}`}
+                {RANURAS.map((ranura, slotIndex) => {
+                  const img = ranurasImagen[slotIndex];
+                  return img ? (
+                    <div
+                      key={ranura.key}
+                      className="relative group aspect-[4/3] rounded-2xl overflow-hidden border border-white/70 bg-slate-100/60 shadow-sm"
                     >
-                      <Icon className="w-4 h-4" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" />
-                    </button>
-                  </div>
-                ))}
-
-                {Array.from({ length: ranurasVacias }).map((_, k) => {
-                  const indice = imagenesCargadas.length + k;
-                  return (
+                      <img
+                        src={img.preview}
+                        alt={ranura.titulo}
+                        className="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105"
+                      />
+                      <div className="absolute inset-x-0 bottom-0 p-2.5 bg-linear-to-t from-slate-900/70 to-transparent">
+                        <span className="text-[11px] font-semibold text-white">{ranura.titulo}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removeSlotImagen(slotIndex)}
+                        disabled={isBusy}
+                        className="absolute top-2 right-2 w-7 h-7 rounded-full bg-white/80 backdrop-blur text-slate-700 hover:bg-red-600 hover:text-white flex items-center justify-center shadow transition cursor-pointer"
+                        aria-label={`Quitar ${ranura.titulo}`}
+                      >
+                        <Icon className="w-4 h-4" strokeWidth={2.5} d="M6 18L18 6M6 6l12 12" />
+                      </button>
+                    </div>
+                  ) : (
                     <label
-                      key={`vacia-${indice}`}
+                      key={ranura.key}
                       className={`aspect-[4/3] rounded-2xl border-2 border-dashed flex flex-col items-center justify-center gap-2 px-4 text-center transition ${
                         isBusy
                           ? 'border-slate-200 bg-white/30 text-slate-300 cursor-not-allowed'
@@ -434,15 +422,15 @@ export default function Analisisdatos() {
                       }`}
                     >
                       <span className="w-11 h-11 rounded-full bg-[#002060]/10 flex items-center justify-center">
-                        <Icon className="w-6 h-6" d={iconosRanura[indice]} />
+                        <Icon className="w-6 h-6" d={ranura.icono} />
                       </span>
-                      <span className="text-xs font-bold">{etiquetasRanura[indice]}</span>
-                      <span className="text-[10px] font-medium opacity-75">{subtitulosRanura[indice]}</span>
+                      <span className="text-xs font-bold">{ranura.titulo}</span>
+                      <span className="text-[10px] font-medium opacity-75">{ranura.subtitulo}</span>
                       <input
                         type="file"
                         multiple
                         accept="image/jpeg,image/jpg,image/png"
-                        onChange={handleImagenesChange}
+                        onChange={(e) => handleSlotChange(slotIndex, e)}
                         disabled={isBusy}
                         className="hidden"
                       />
@@ -458,18 +446,18 @@ export default function Analisisdatos() {
                   type="button"
                   onClick={handleAnalizarConIA}
                   disabled={!puedeAnalizarConIA}
-                  className="w-full flex items-center justify-center gap-2 py-3.5 rounded-2xl bg-linear-to-r from-[#002060] to-[#1d4ed8] text-white font-bold shadow-lg shadow-[#002060]/25 transition hover:shadow-xl hover:-translate-y-0.5 disabled:from-slate-300 disabled:to-slate-300 disabled:shadow-none disabled:translate-y-0 disabled:cursor-not-allowed"
+                  className="w-full flex items-center justify-center gap-2 py-3.5 rounded-2xl bg-linear-to-r from-[#002060] to-[#1d4ed8] text-white font-bold shadow-lg shadow-[#002060]/25 transition hover:shadow-xl hover:-translate-y-0.5 disabled:from-slate-300 disabled:to-slate-300 disabled:shadow-none disabled:translate-y-0 disabled:cursor-not-allowed cursor-pointer"
                 >
                   <Icon className="w-5 h-5" d="M9.813 15.904L9 18.75l-.813-2.846a4.5 4.5 0 00-3.09-3.09L2.25 12l2.846-.813a4.5 4.5 0 003.09-3.09L9 5.25l.813 2.846a4.5 4.5 0 003.09 3.09L15.75 12l-2.846.813a4.5 4.5 0 00-3.09 3.09zM18.259 8.715L18 9.75l-.259-1.035a3.375 3.375 0 00-2.455-2.456L14.25 6l1.036-.259a3.375 3.375 0 002.455-2.456L18 2.25l.259 1.035a3.375 3.375 0 002.456 2.456L21.75 6l-1.035.259a3.375 3.375 0 00-2.456 2.456z" />
                   Analizar con IA
                 </button>
                 <p className="mt-2 text-[11px] text-slate-500 text-center">
-                  Si escribes nombre o descripción abajo, la IA los toma en cuenta
+                  Si escribes nombre o descripción abajo, la IA los toma en cuenta y guarda directo en Completados
                 </p>
               </div>
             </section>
 
-            {/* 2. NOMBRE Y DESCRIPCIÓN */}
+            {/* 2. NOMBRE Y DESCRIPCIÓN (OPCIONALES PARA LA IA · SIN BOTÓN DE BORRADOR) */}
             <section className={`${glassCard} p-6`}>
               <h2 className="flex items-center gap-2.5 font-title text-lg font-black text-[#002060] uppercase tracking-wide mb-5">
                 <Icon className="w-6 h-6 text-[#002060]/70" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L10.582 16.07a4.5 4.5 0 01-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 011.13-1.897l8.932-8.931z" />
@@ -490,9 +478,6 @@ export default function Analisisdatos() {
                     placeholder="Marca y modelo · Ej. Torno Paralelo"
                     className={`${glassInput} px-4`}
                   />
-                  {!tieneNombre && (
-                    <p className="mt-1 text-[11px] text-amber-700">Requerido solo para guardar sin IA</p>
-                  )}
                 </div>
 
                 <div>
@@ -507,26 +492,6 @@ export default function Analisisdatos() {
                     placeholder="Funcionamiento, partes móviles, fuentes de energía..."
                     className={`${glassInput} px-4 resize-none`}
                   />
-                  {!tieneDescripcion && (
-                    <p className="mt-1 text-[11px] text-amber-700">Requerido solo para guardar sin IA</p>
-                  )}
-                </div>
-
-                <div className="flex flex-col items-end gap-1.5">
-                  <button
-                    type="button"
-                    onClick={handleGuardarBorrador}
-                    disabled={!puedeGuardarBorrador}
-                    className="w-full md:w-auto flex items-center justify-center gap-2 px-6 py-3 rounded-2xl border border-[#002060]/30 bg-white/50 backdrop-blur text-[#002060] font-bold transition hover:bg-white/90 hover:border-[#002060]/60 disabled:opacity-50 disabled:cursor-not-allowed"
-                  >
-                    <Icon className="w-5 h-5" d="M4.5 12.75l6 6 9-13.5" />
-                    Guardar borrador
-                  </button>
-                  {faltantesBorrador.length > 0 && (
-                    <p className="text-[11px] text-slate-500">
-                      Sin IA falta: {faltantesBorrador.join(', ')}
-                    </p>
-                  )}
                 </div>
               </div>
             </section>

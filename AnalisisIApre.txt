@@ -1,0 +1,110 @@
+{
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "analisis-ia-pre",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -1056,
+        608
+      ],
+      "id": "1b4a55fa-4261-43ae-a0fe-6b9e3ec1e653",
+      "name": "AnalisisIApre",
+      "webhookId": "4144022c-4a8c-4e79-b12b-26cf483f4fae"
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ $json.output[0].content[0].text }}",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        -384,
+        608
+      ],
+      "id": "fbc04405-c6cb-4d00-8286-0af25eb23637",
+      "name": "Respond to Webhook2"
+    },
+    {
+      "parameters": {
+        "modelId": {
+          "__rl": true,
+          "value": "gpt-4o-mini",
+          "mode": "list",
+          "cachedResultName": "GPT-4O-MINI"
+        },
+        "responses": {
+          "values": [
+            {
+              "role": "system",
+              "content": "=Actúa como un Ingeniero Industrial Senior experto en seguridad de maquinaria y la NOM-004-STPS.\nAnaliza las imágenes adjuntas de la maquinaria industrial para generar o validar su ficha técnica.\n\nDATOS PRELIMINARES DEL USUARIO:\n- Nombre propuesto: {{ $json.body.datos_usuario.nombre }}\n- Descripción propuesta: {{ $json.body.datos_usuario.descripcion }}\n\nREGLAS DE ANÁLISIS:\n1. VALIDACIÓN: Compara los datos del usuario con la máquina visible en las fotografías.\n2. MEJORA: Si el usuario acertó (total o parcialmente), conserva su intención usando lenguaje técnico y conciso.\n3. CORRECCIÓN: Si los campos están vacíos o el usuario se equivocó de máquina, descarta su entrada y genera los datos desde cero según la imagen.\n4. ESTILO Y EXTENSIÓN DE LA DESCRIPCIÓN:\n   - Extensión estricta: 2 oraciones (máximo 50 palabras).\n   - No repitas el nombre del equipo al inicio.\n   - Menciona únicamente: función principal, fuente de energía visible y partes móviles/punto de operación clave.\n   - NO afirmes si cumple o no con la NOM-004-STPS ni agregues texto introductorio o de relleno.\n5. FORMATO: Responde únicamente con un objeto JSON válido, sin Markdown ni explicaciones.\n\nEJEMPLO DE SALIDA ESPERADA:\n{\n  \"nombre\": \"Fresadora Vertical de Torreta Bridgeport Serie I\",\n  \"descripcion\": \"Máquina herramienta eléctrica para mecanizado y corte de metales mediante arranque de viruta. Cuenta con cabezal motorizado con husillo giratorio, mesa de trabajo ajustable en ejes X, Y y Z mediante manivelas, y transmisión mecánica superior.\"\n}"
+            },
+            {
+              "type": "image",
+              "imageUrl": "={{ $json.body.imagenes[0] }}",
+              "imageDetail": "low"
+            }
+          ]
+        },
+        "builtInTools": {},
+        "options": {
+          "textFormat": {
+            "textOptions": {
+              "type": "json_object"
+            }
+          }
+        }
+      },
+      "type": "@n8n/n8n-nodes-langchain.openAi",
+      "typeVersion": 2.1,
+      "position": [
+        -800,
+        608
+      ],
+      "id": "09a8d476-4c22-4b65-acbb-6e9d7e4fc064",
+      "name": "Message a model1",
+      "credentials": {
+        "openAiApi": {
+          "id": "rygwTOVuq0tJtAuP",
+          "name": "AgenteNom004"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "AnalisisIApre": {
+      "main": [
+        [
+          {
+            "node": "Message a model1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Message a model1": {
+      "main": [
+        [
+          {
+            "node": "Respond to Webhook2",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": true,
+    "instanceId": "ca2b220f766a54dcdaa18c5379f2ce85d9d7a5d0f65bebfe1de306ad8ef866e0"
+  }
+}

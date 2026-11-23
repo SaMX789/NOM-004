@@ -200,8 +200,20 @@ export const analizarConIA = async ({ imagenes, datos_usuario }) => {
     throw new Error('La respuesta de la IA no es un JSON válido.', { cause: error });
   }
 
-  // n8n puede devolver el objeto directo o un arreglo de items
-  const resultado = Array.isArray(datos) ? datos[0] : datos;
+  // n8n puede devolver el objeto directo, un arreglo [{ ... }], o la estructura cruda del nodo OpenAI
+  let resultado = Array.isArray(datos) ? datos[0] : datos;
+  const rawOpenAi = resultado?.output?.[0]?.content?.[0]?.text;
+  if (rawOpenAi !== undefined) {
+    resultado =
+      typeof rawOpenAi === 'string'
+        ? JSON.parse(rawOpenAi.replace(/```json|```/gi, '').trim())
+        : rawOpenAi;
+  }
+
+  if (resultado?.error) {
+    throw new Error(resultado.error);
+  }
+
   const nombre = aTexto(resultado?.nombre);
   const descripcion = aTexto(resultado?.descripcion);
 
@@ -209,19 +221,24 @@ export const analizarConIA = async ({ imagenes, datos_usuario }) => {
     throw new Error('La IA respondió sin nombre o sin descripción del equipo.');
   }
 
-  return { nombre, descripcion };
+  const riesgos =
+    resultado?.riesgos && typeof resultado.riesgos === 'object' ? resultado.riesgos : {};
+  const matriz = Array.isArray(resultado?.matriz) ? resultado.matriz : [];
+
+  return { nombre, descripcion, riesgos, matriz };
 };
 
 /* ------------------------------------------------------------------ */
-/* Base de datos · `equipos` + `equipos_imagenes`                      */
+/* Base de datos · `equipos` + `equipos_imagenes` + `analisis_equipos` */
 /* ------------------------------------------------------------------ */
 
 /**
- * Inserta el equipo y sus imágenes. Si falla el registro de imágenes, borra el equipo
- * (las FK con ON DELETE CASCADE limpian cualquier fila dependiente).
+ * Inserta el equipo, sus imágenes y su registro en `analisis_equipos`
+ * para que pase directamente a 'Completados'.
+ * Si falla algún paso secundario, borra el equipo (ON DELETE CASCADE limpia hijos).
  * @returns {Promise<{ id: string }>}
  */
-const insertarEquipo = async ({ fkEvaluacion, nombre, descripcion, imagenes }) => {
+const insertarEquipo = async ({ fkEvaluacion, nombre, descripcion, imagenes, riesgos, matriz }) => {
   const { data: equipo, error: errorEquipo } = await supabase
     .from('equipos')
     .insert({
@@ -246,6 +263,19 @@ const insertarEquipo = async ({ fkEvaluacion, nombre, descripcion, imagenes }) =
   if (errorImagenes) {
     await supabase.from('equipos').delete().eq('id', equipo.id);
     throw errorImagenes;
+  }
+
+  const { error: errorAnalisis } = await supabase.from('analisis_equipos').insert({
+    fk_equipo: equipo.id,
+    analysis: {
+      riesgos: riesgos || {},
+      matriz: Array.isArray(matriz) ? matriz : []
+    }
+  });
+
+  if (errorAnalisis) {
+    await supabase.from('equipos').delete().eq('id', equipo.id);
+    throw errorAnalisis;
   }
 
   return equipo;
@@ -292,57 +322,23 @@ export const registrarConIA = async ({
       fkEvaluacion,
       nombre: resultadoIA.nombre,
       descripcion: resultadoIA.descripcion,
-      imagenes
+      imagenes,
+      riesgos: resultadoIA.riesgos,
+      matriz: resultadoIA.matriz
     });
 
     guardarMetaOpcional(equipo.id, { identificacion, departamento });
 
-    return { id: equipo.id, nombre: resultadoIA.nombre, descripcion: resultadoIA.descripcion };
+    return {
+      id: equipo.id,
+      nombre: resultadoIA.nombre,
+      descripcion: resultadoIA.descripcion,
+      riesgos: resultadoIA.riesgos,
+      matriz: resultadoIA.matriz
+    };
   } catch (error) {
     await eliminarArchivos(imagenes.map((img) => img.path)); // rollback de archivos huérfanos
     throw error.code ? new Error(mensajeError(error), { cause: error }) : error;
   }
 };
 
-/**
- * Flujo B · "Guardar borrador" (sin IA, cero llamadas a n8n).
- * Exige al menos 1 imagen y nombre + descripción con contenido real.
- */
-export const guardarBorrador = async ({
-  archivos,
-  userId,
-  fkEvaluacion,
-  nombre,
-  descripcion,
-  identificacion = '',
-  departamento = '',
-  onFase
-}) => {
-  validarEntrada({ archivos, userId, fkEvaluacion });
-
-  const nombreLimpio = aTexto(nombre);
-  const descripcionLimpia = aTexto(descripcion);
-  if (!nombreLimpio || !descripcionLimpia) {
-    throw new Error('Para guardar sin IA debes escribir el nombre y la descripción del equipo.');
-  }
-
-  onFase?.(FASES.SUBIENDO);
-  const imagenes = await subirImagenes(archivos, userId);
-
-  try {
-    onFase?.(FASES.GUARDANDO);
-    const equipo = await insertarEquipo({
-      fkEvaluacion,
-      nombre: nombreLimpio,
-      descripcion: descripcionLimpia,
-      imagenes
-    });
-
-    guardarMetaOpcional(equipo.id, { identificacion, departamento });
-
-    return { id: equipo.id, nombre: nombreLimpio, descripcion: descripcionLimpia };
-  } catch (error) {
-    await eliminarArchivos(imagenes.map((img) => img.path)); // rollback de archivos huérfanos
-    throw error.code ? new Error(mensajeError(error), { cause: error }) : error;
-  }
-};

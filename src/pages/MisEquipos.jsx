@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { dbService, EQUIPO_STATUS } from '../services/dbService';
-import { obtenerProyectoActivo } from '../services/equiposService';
-import { analizarEquipoProfundo, generarDocumentoWord } from '../services/n8nService';
+import { analizarConIA, obtenerProyectoActivo } from '../services/equiposService';
+import { generarDocumentoWord } from '../services/n8nService';
 import { useAuth } from '../context/AuthContext';
 import NotificationToast, { useNotification } from '../components/NotificationToast';
 
@@ -107,10 +107,9 @@ export default function MisEquipos() {
   const [equipos, setEquipos] = useState([]);
   const [drivePool, setDrivePool] = useState(IMAGENES_DRIVE_DEMO); // Lista total de imágenes en la bandeja izquierda
   const [dirtyIds, setDirtyIds] = useState({});         // { [id]: true } cuando hay ediciones locales sin guardar
-  const [savingId, setSavingId] = useState(null);       // ID del borrador que se está guardando manualmente
+  const [savingId, setSavingId] = useState(null);       // ID del equipo que se está guardando manualmente
   const [itemStatus, setItemStatus] = useState({});     // { [id]: { state: 'queued'|'analyzing'|'done'|'error', error?: string } }
-  const [expandedId, setExpandedId] = useState(null);   // ID del equipo completado cuya matriz está desplegada
-  const [editingId, setEditingId] = useState(null);     // ID del grupo abierto en la ventana lateral (SOLO con botón Editar)
+  const [editingId, setEditingId] = useState(null);     // ID del equipo abierto en la barra lateral deslizable
   const [previewImage, setPreviewImage] = useState(null); // { url, nombre } para ver imagen en grande con fondo desenfocado
   const [dragOverTarget, setDragOverTarget] = useState(null); // Clave visual del destino durante drag & drop
 
@@ -395,33 +394,12 @@ export default function MisEquipos() {
         delete copia[equipo.id];
         return copia;
       });
-      showToast(`Cambios guardados en "${actualizado.equipo || 'Borrador'}"`, 'success');
+      showToast(`Cambios guardados en "${actualizado.equipo || 'Equipo'}"`, 'success');
       if (cerrarAlGuardar) setEditingId(null);
       return actualizado;
     } catch (error) {
       showToast(error.message, 'error');
       throw error;
-    } finally {
-      setSavingId(null);
-    }
-  };
-
-  const handleReabrirComoBorrador = async (equipo) => {
-    setSavingId(equipo.id);
-    try {
-      const actualizado = await dbService.reabrirComoBorrador(equipo.id);
-      const detalle = extraerImagenesDetalle(actualizado);
-      setEquipos(prev =>
-        prev.map(eq =>
-          eq.id === equipo.id
-            ? { ...actualizado, imagenes_detalle: detalle, imagenes_urls: detalle.map((d) => d.url) }
-            : eq
-        )
-      );
-      setEditingId(actualizado.id);
-      showToast(`"${actualizado.equipo || 'Equipo'}" regresó a borrador para edición`, 'success');
-    } catch (error) {
-      showToast(error.message, 'error');
     } finally {
       setSavingId(null);
     }
@@ -448,46 +426,47 @@ export default function MisEquipos() {
     }
   };
 
-  // --- LÓGICA UNITARIA DE ANÁLISIS PROFUNDO (WEBHOOK 2 · SOLO TEXTO) ---
+  // --- LÓGICA UNITARIA DE ANÁLISIS UNIFICADO CON IA (IMÁGENES + TEXTO OPCIONAL -> COMPLETADOS) ---
   const procesarUnEquipoProfundo = async (equipoActual) => {
-    const nombre = (equipoActual.equipo || '').trim();
-    const descripcion = (equipoActual.descripcion_manual || '').trim();
+    const detalle = equipoActual.imagenes_detalle || extraerImagenesDetalle(equipoActual);
+    const urls = detalle.map((d) => d.url).filter(Boolean);
 
-    if (!nombre || !descripcion) {
-      throw new Error('Abre "Editar" para completar el Nombre y la Descripción técnica antes de analizar.');
+    if (urls.length === 0) {
+      throw new Error('Arrastra al menos 1 imagen al grupo antes de analizar.');
     }
 
-    let equipoSincronizado = equipoActual;
-    if (dirtyIds[equipoActual.id] && !equipoActual.esLocal) {
-      equipoSincronizado = await dbService.guardarBorrador(equipoActual);
-      setDirtyIds(prev => {
-        const copia = { ...prev };
-        delete copia[equipoActual.id];
-        return copia;
-      });
-    }
-
-    const payloadTexto = {
-      user_id: userId,
-      equipo_id: equipoSincronizado.id,
-      equipo: nombre,
-      identificacion: equipoSincronizado.identificacion || '',
-      departamento: equipoSincronizado.departamento || '',
-      descripcion
-    };
-
-    const { riesgos, matriz } = await analizarEquipoProfundo(payloadTexto);
-
-    const completadoEnDb = await dbService.marcarCompletado(equipoSincronizado.id, {
-      riesgos,
-      matriz
+    // 1. Llamar al webhook unificado de n8n enviando las URLs del grupo y cualquier nombre/descripción preliminar
+    const resultadoIA = await analizarConIA({
+      imagenes: urls,
+      datos_usuario: {
+        nombre: (equipoActual.equipo || '').trim(),
+        descripcion: (equipoActual.descripcion_manual || '').trim()
+      }
     });
 
-    const detalle = equipoActual.imagenes_detalle || extraerImagenesDetalle(completadoEnDb);
+    // 2. Actualizar nombre y descripción definitivos en la tabla `equipos`
+    await dbService.guardarBorrador({
+      ...equipoActual,
+      equipo: resultadoIA.nombre,
+      descripcion_manual: resultadoIA.descripcion
+    });
+
+    setDirtyIds(prev => {
+      const copia = { ...prev };
+      delete copia[equipoActual.id];
+      return copia;
+    });
+
+    // 3. Guardar riesgos y matriz en `analisis_equipos` -> pasa directo a 'Completados'
+    const completadoEnDb = await dbService.marcarCompletado(equipoActual.id, {
+      riesgos: resultadoIA.riesgos || {},
+      matriz: resultadoIA.matriz || []
+    });
+
     const fusionado = {
       ...completadoEnDb,
       imagenes_detalle: detalle,
-      imagenes_urls: detalle.map((d) => d.url)
+      imagenes_urls: urls
     };
 
     setEquipos(prev => prev.map(eq => (eq.id === fusionado.id ? fusionado : eq)));
@@ -505,7 +484,8 @@ export default function MisEquipos() {
     const incompletos = [];
 
     for (const eq of listaBorradores) {
-      if ((eq.equipo || '').trim() && (eq.descripcion_manual || '').trim()) {
+      const urls = (eq.imagenes_detalle || eq.imagenes_urls || []);
+      if (urls.length > 0 && !eq.esLocal) {
         listos.push(eq);
       } else {
         incompletos.push(eq);
@@ -518,7 +498,9 @@ export default function MisEquipos() {
         incompletos.forEach(eq => {
           next[eq.id] = {
             state: 'error',
-            error: 'Presiona "Editar" y completa Nombre y Descripción técnica.'
+            error: eq.esLocal
+              ? 'Este grupo local aún no está sincronizado en Supabase.'
+              : 'Agrega al menos 1 imagen al grupo antes de analizar.'
           };
         });
         return next;
@@ -526,7 +508,7 @@ export default function MisEquipos() {
     }
 
     if (listos.length === 0) {
-      showToast('Presiona "Editar" para completar Nombre y Descripción antes de analizar.', 'error');
+      showToast('No hay grupos con imágenes sincronizadas listos para analizar.', 'error');
       return;
     }
 
@@ -770,7 +752,7 @@ export default function MisEquipos() {
 
         {/* Panel lateral derecho que se desliza suavemente */}
         <aside
-          className={`absolute inset-y-0 right-0 w-full max-w-lg bg-white/85 backdrop-blur-2xl border-l border-white/70 shadow-[-20px_0_60px_rgba(0,32,96,0.18)] flex flex-col transition-transform duration-300 ease-out ${
+          className={`absolute inset-y-0 right-0 w-full max-w-2xl bg-white/90 backdrop-blur-2xl border-l border-white/70 shadow-[-20px_0_60px_rgba(0,32,96,0.18)] flex flex-col transition-transform duration-300 ease-out ${
             equipoEnEdicion ? 'translate-x-0' : 'translate-x-full'
           }`}
         >
@@ -780,9 +762,11 @@ export default function MisEquipos() {
               <div className="relative bg-linear-to-r from-[#002060] to-[#1d4ed8] text-white px-6 py-5 flex items-center justify-between gap-4">
                 <div>
                   <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-blue-200">
-                    Grupo #{indiceEnEdicion >= 0 ? indiceEnEdicion + 1 : 1} · Edición de datos
+                    {equipoEnEdicion.status === EQUIPO_STATUS.COMPLETADO
+                      ? 'Equipo Completado · Ficha y Estudio NOM-004'
+                      : `Grupo #${indiceEnEdicion >= 0 ? indiceEnEdicion + 1 : 1} · Edición de datos`}
                   </span>
-                  <h2 className="font-title text-xl font-black uppercase tracking-wide truncate max-w-xs">
+                  <h2 className="font-title text-xl font-black uppercase tracking-wide truncate max-w-md">
                     {equipoEnEdicion.equipo || 'Equipo sin nombre'}
                   </h2>
                 </div>
@@ -891,7 +875,7 @@ export default function MisEquipos() {
                     Descripción técnica <span className="text-red-500">*</span>
                   </label>
                   <textarea
-                    rows={6}
+                    rows={4}
                     value={equipoEnEdicion.descripcion_manual || ''}
                     onChange={(e) => actualizarCampoLocal(equipoEnEdicion.id, 'descripcion_manual', e.target.value)}
                     disabled={queueProgress.running}
@@ -899,6 +883,109 @@ export default function MisEquipos() {
                     className={`${glassInput} px-4 resize-none`}
                   />
                 </div>
+
+                {/* 4. ESTUDIO NOM-004 (DEBAJO DE NOMBRE Y DESCRIPCIÓN EN LA BARRA LATERAL) */}
+                {equipoEnEdicion.status === EQUIPO_STATUS.COMPLETADO && (
+                  <div className="pt-4 border-t border-slate-200/80 space-y-5">
+                    <div className="flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1.5 text-xs font-black uppercase tracking-wide text-[#002060]">
+                        <Icon className="w-4 h-4 text-emerald-600" strokeWidth={2.25} d="M9 12.75L11.25 15 15 9.75M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                        Estudio de Riesgos NOM-004-STPS
+                      </span>
+                      <span className="text-[10px] px-2.5 py-0.5 rounded-full font-bold bg-emerald-100 text-emerald-800">
+                        Completado
+                      </span>
+                    </div>
+
+                    {/* Tabla 1: Riesgos por Tipo Evaluados */}
+                    <div>
+                      <p className="text-[11px] font-extrabold uppercase text-slate-600 mb-2">
+                        Riesgos por Tipo Evaluados
+                      </p>
+                      <div className="overflow-x-auto rounded-2xl border border-slate-200/80 bg-white/85 shadow-2xs">
+                        <table className="w-full text-left border-collapse text-xs">
+                          <thead>
+                            <tr className="bg-slate-100/90 text-slate-800 font-bold">
+                              <th className="p-2.5">Riesgo Potencial</th>
+                              <th className="p-2.5 w-24 text-center">Estado</th>
+                              <th className="p-2.5">Medidas de Control</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200/70">
+                            {CATALOGO_RIESGOS.map(({ code, label }) => {
+                              const riesgosObj =
+                                equipoEnEdicion.riesgos && typeof equipoEnEdicion.riesgos === 'object'
+                                  ? equipoEnEdicion.riesgos
+                                  : {};
+                              const r = riesgosObj[code] || {};
+                              const presente = Boolean(r.presente);
+                              return (
+                                <tr key={code}>
+                                  <td className="p-2.5 font-semibold text-slate-800">{label}</td>
+                                  <td className="p-2.5 text-center">
+                                    <span
+                                      className={`px-2 py-0.5 rounded-full font-bold text-[11px] ${
+                                        presente ? 'bg-red-100 text-red-800' : 'bg-slate-100 text-slate-500'
+                                      }`}
+                                    >
+                                      {presente ? 'Presente' : 'Ausente'}
+                                    </span>
+                                  </td>
+                                  <td className="p-2.5 text-slate-600">
+                                    {r.observacion || (presente ? '-' : 'No aplica')}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+
+                    {/* Tabla 2: Matriz de Valoración NOM-004 */}
+                    <div>
+                      <p className="text-[11px] font-extrabold uppercase text-slate-600 mb-2">
+                        Matriz de Valoración NOM-004
+                      </p>
+                      <div className="overflow-x-auto rounded-2xl border border-slate-200/80 bg-white/85 shadow-2xs">
+                        <table className="w-full text-xs border-collapse text-center">
+                          <thead>
+                            <tr className="bg-[#002060] text-white">
+                              <th className="p-2">Riesgo</th>
+                              <th className="p-2">Tipo de Daño</th>
+                              <th className="p-2">Grav.</th>
+                              <th className="p-2">Prob.</th>
+                              <th className="p-2">Valor</th>
+                              <th className="p-2">Nivel</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-200/70">
+                            {Array.isArray(equipoEnEdicion.matriz) && equipoEnEdicion.matriz.length > 0 ? (
+                              equipoEnEdicion.matriz.map((row, idx) => (
+                                <tr key={idx}>
+                                  <td className="p-2 font-bold uppercase">{row.riesgo}</td>
+                                  <td className="p-2 text-left">{row.tipo_daño || row.tipo_danio}</td>
+                                  <td className="p-2 font-bold">{row.gravedad}</td>
+                                  <td className="p-2 font-bold">{row.probabilidad}</td>
+                                  <td className="p-2 font-extrabold">{row.valor}</td>
+                                  <td className={`p-2 ${getNivelBadgeClass(row.valor)}`}>
+                                    {row.nivel}
+                                  </td>
+                                </tr>
+                              ))
+                            ) : (
+                              <tr>
+                                <td colSpan="6" className="p-3 text-slate-400 italic">
+                                  Sin riesgos presentes registrados en la matriz.
+                                </td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Pie fijo del panel deslizable */}
@@ -1419,11 +1506,9 @@ export default function MisEquipos() {
                       {completados.map((item) => {
                         const primeraImg = (item.imagenes_detalle || [])[0] || null;
                         const matriz = Array.isArray(item.matriz) ? item.matriz : [];
-                        const riesgos = item.riesgos && typeof item.riesgos === 'object' ? item.riesgos : {};
-                        const abierto = expandedId === item.id;
 
                         return (
-                          <article key={item.id} className={`${glassCard} p-5 space-y-4`}>
+                          <article key={item.id} className={`${glassCard} p-5`}>
                             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
                               <div className="lg:col-span-7 flex items-center gap-4 min-w-0">
                                 {primeraImg && (
@@ -1440,7 +1525,7 @@ export default function MisEquipos() {
                                       {item.equipo || 'Sin nombre'}
                                     </h3>
                                     <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-emerald-100/80 text-emerald-800">
-                                      Completado
+                                      Completado · {matriz.length} riesgo(s)
                                     </span>
                                   </div>
                                   {item.descripcion_manual && (
@@ -1472,19 +1557,11 @@ export default function MisEquipos() {
                                 <div className="flex items-center gap-2">
                                   <button
                                     type="button"
-                                    onClick={() => setExpandedId(abierto ? null : item.id)}
-                                    className="px-3.5 py-2 rounded-xl border border-slate-200/80 bg-white/70 hover:bg-white text-[#002060] font-bold text-xs transition"
+                                    onClick={() => setEditingId(item.id)}
+                                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-[#002060]/25 bg-white/80 hover:bg-white text-[#002060] font-bold text-xs shadow-2xs transition cursor-pointer"
                                   >
-                                    {abierto ? 'Ocultar matriz' : `Matriz (${matriz.length})`}
-                                  </button>
-
-                                  <button
-                                    type="button"
-                                    onClick={() => handleReabrirComoBorrador(item)}
-                                    disabled={queueProgress.running || savingId === item.id}
-                                    className="px-3 py-2 rounded-xl border border-amber-200/80 bg-amber-50/70 hover:bg-amber-100/80 text-amber-800 font-bold text-xs transition disabled:opacity-50"
-                                  >
-                                    Editar
+                                    <Icon className="w-4 h-4" d="M16.862 4.487l1.687-1.688a1.875 1.875 0 112.652 2.652L10.582 16.07a4.5 4.5 0 01-1.897 1.13L6 18l.8-2.685a4.5 4.5 0 011.13-1.897l8.932-8.931z" />
+                                    Editar / Ver estudio
                                   </button>
 
                                   <button
@@ -1493,98 +1570,13 @@ export default function MisEquipos() {
                                     disabled={queueProgress.running}
                                     title="Eliminar equipo"
                                     aria-label="Eliminar equipo"
-                                    className="p-2 rounded-xl border border-red-200/70 bg-red-50/60 hover:bg-red-100/80 text-red-600 transition disabled:opacity-50"
+                                    className="p-2 rounded-xl border border-red-200/70 bg-red-50/60 hover:bg-red-100/80 text-red-600 transition disabled:opacity-50 cursor-pointer"
                                   >
                                     <Icon className="w-4 h-4" d="M14.74 9l-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 01-2.244 2.077H8.084a2.25 2.25 0 01-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 00-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 013.478-.397m7.5 0v-.916c0-1.18-.91-2.164-2.09-2.201a51.964 51.964 0 00-3.32 0c-1.18.037-2.09 1.022-2.09 2.201v.916m7.5 0a48.667 48.667 0 00-7.5 0" />
                                   </button>
                                 </div>
                               </div>
                             </div>
-
-                            {/* Vista desplegable de Riesgos y Matriz NOM-004 */}
-                            {abierto && (
-                              <div className="pt-4 border-t border-slate-200/60 space-y-5">
-                                <div>
-                                  <p className="text-xs font-extrabold uppercase text-[#002060] mb-2">
-                                    Riesgos por Tipo Evaluados
-                                  </p>
-                                  <div className="overflow-x-auto rounded-2xl border border-slate-200/80 bg-white/70">
-                                    <table className="w-full text-left border-collapse text-xs">
-                                      <thead>
-                                        <tr className="bg-slate-100/80 text-slate-800 font-bold">
-                                          <th className="p-2.5">Riesgo Potencial</th>
-                                          <th className="p-2.5 w-24 text-center">Estado</th>
-                                          <th className="p-2.5">Observaciones / Medidas de Control</th>
-                                        </tr>
-                                      </thead>
-                                      <tbody className="divide-y divide-slate-200/70">
-                                        {CATALOGO_RIESGOS.map(({ code, label }) => {
-                                          const r = riesgos[code] || {};
-                                          const presente = Boolean(r.presente);
-                                          return (
-                                            <tr key={code}>
-                                              <td className="p-2.5 font-semibold text-slate-800">{label}</td>
-                                              <td className="p-2.5 text-center">
-                                                <span className={`px-2 py-0.5 rounded-full font-bold ${
-                                                  presente ? 'bg-red-100 text-red-800' : 'bg-slate-100 text-slate-600'
-                                                }`}>
-                                                  {presente ? 'Presente' : 'Ausente'}
-                                                </span>
-                                              </td>
-                                              <td className="p-2.5 text-slate-600">
-                                                {r.observacion || (presente ? '-' : 'No aplica')}
-                                              </td>
-                                            </tr>
-                                          );
-                                        })}
-                                      </tbody>
-                                    </table>
-                                  </div>
-                                </div>
-
-                                <div>
-                                  <p className="text-xs font-extrabold uppercase text-[#002060] mb-2">
-                                    Matriz de Valoración NOM-004
-                                  </p>
-                                  <div className="overflow-x-auto rounded-2xl border border-slate-200/80 bg-white/70">
-                                    <table className="w-full text-xs border-collapse text-center">
-                                      <thead>
-                                        <tr className="bg-[#002060] text-white">
-                                          <th className="p-2.5">Riesgo</th>
-                                          <th className="p-2.5">Tipo de Daño</th>
-                                          <th className="p-2.5">Gravedad</th>
-                                          <th className="p-2.5">Probabilidad</th>
-                                          <th className="p-2.5">Valor</th>
-                                          <th className="p-2.5">Nivel</th>
-                                        </tr>
-                                      </thead>
-                                      <tbody className="divide-y divide-slate-200/70">
-                                        {matriz.length > 0 ? (
-                                          matriz.map((row, idx) => (
-                                            <tr key={idx}>
-                                              <td className="p-2.5 font-bold uppercase">{row.riesgo}</td>
-                                              <td className="p-2.5 text-left">{row.tipo_daño || row.tipo_danio}</td>
-                                              <td className="p-2.5 font-bold">{row.gravedad}</td>
-                                              <td className="p-2.5 font-bold">{row.probabilidad}</td>
-                                              <td className="p-2.5 font-extrabold">{row.valor}</td>
-                                              <td className={`p-2.5 ${getNivelBadgeClass(row.valor)}`}>
-                                                {row.nivel}
-                                              </td>
-                                            </tr>
-                                          ))
-                                        ) : (
-                                          <tr>
-                                            <td colSpan="6" className="p-3 text-slate-400 italic">
-                                              Sin riesgos presentes registrados en la matriz.
-                                            </td>
-                                          </tr>
-                                        )}
-                                      </tbody>
-                                    </table>
-                                  </div>
-                                </div>
-                              </div>
-                            )}
                           </article>
                         );
                       })}
