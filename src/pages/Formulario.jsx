@@ -893,6 +893,7 @@ export default function Formulario() {
     );
     localStorage.setItem('company_name', cliente.razon_social);
     localStorage.setItem('company_address', cliente.domicilio);
+    localStorage.setItem('company_logo', cliente.logo_url || '');
 
     navigate('/analisis-datos');
   };

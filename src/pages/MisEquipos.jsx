@@ -7,14 +7,14 @@ import { useAuth } from '../context/AuthContext';
 import NotificationToast, { useNotification } from '../components/NotificationToast';
 
 const CATALOGO_RIESGOS = [
-  { code: 'a1', label: 'a1) Partes en movimiento' },
-  { code: 'a2', label: 'a2) Generación de calor' },
-  { code: 'a3', label: 'a3) Electricidad estática' },
+  { code: 'a1', label: 'a1) Partes en movimiento de la maquinaria y equipo' },
+  { code: 'a2', label: 'a2) Generación de calor de la maquinaria y equipo' },
+  { code: 'a3', label: 'a3) Electricidad estática de la maquinaria y equipo' },
   { code: 'b1', label: 'b1) Superficies cortantes' },
-  { code: 'b2', label: 'b2) Proyección de material' },
-  { code: 'b3', label: 'b3) Calentamiento de material' },
-  { code: 'c1', label: 'c1) Manejo de herramientas' },
-  { code: 'c2', label: 'c2) Condiciones de operación' }
+  { code: 'b2', label: 'b2) Proyección de materia prima, subproducto y producto terminado' },
+  { code: 'b3', label: 'b3) Calentamiento de materia prima, subproducto y producto terminado' },
+  { code: 'c1', label: 'c1) Manejo de la herramienta' },
+  { code: 'c2', label: 'c2) Condiciones de la herramienta' }
 ];
 
 // Genera una imagen SVG de muestra (data URI) para previsualizar fotos reales en la bandeja de Drive
@@ -110,6 +110,7 @@ export default function MisEquipos() {
   const [savingId, setSavingId] = useState(null);       // ID del equipo que se está guardando manualmente
   const [itemStatus, setItemStatus] = useState({});     // { [id]: { state: 'queued'|'analyzing'|'done'|'error', error?: string } }
   const [editingId, setEditingId] = useState(null);     // ID del equipo abierto en la barra lateral deslizable
+  const [isDrawerExpanded, setIsDrawerExpanded] = useState(false); // Expandir / retraer el ancho de la barra lateral
   const [previewImage, setPreviewImage] = useState(null); // { url, nombre } para ver imagen en grande con fondo desenfocado
   const [dragOverTarget, setDragOverTarget] = useState(null); // Clave visual del destino durante drag & drop
 
@@ -137,6 +138,20 @@ export default function MisEquipos() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
+  }, [editingId, previewImage]);
+
+  // Bloquear el scroll de la página de fondo mientras el panel lateral o el visor de imagen estén abiertos
+  useEffect(() => {
+    if (!editingId && !previewImage) return;
+    const prevBodyOverflow = document.body.style.overflow;
+    const prevHtmlOverflow = document.documentElement.style.overflow;
+    document.body.style.overflow = 'hidden';
+    document.documentElement.style.overflow = 'hidden';
+
+    return () => {
+      document.body.style.overflow = prevBodyOverflow;
+      document.documentElement.style.overflow = prevHtmlOverflow;
+    };
   }, [editingId, previewImage]);
 
   // Carga inicial desde Supabase: equipos del estudio activo y registro de sus imágenes en la lista de Drive
@@ -640,7 +655,8 @@ export default function MisEquipos() {
 
       const datosEmpresaRaw = localStorage.getItem('programa_seguridad_todos_datos');
       const datosEmpresa = datosEmpresaRaw ? JSON.parse(datosEmpresaRaw) : {};
-      const logoEmpresa = localStorage.getItem('company_logo') || null;
+      const logoEmpresaRaw = localStorage.getItem('company_logo') || null;
+      const logoEmpresa = logoEmpresaRaw ? await urlToBase64Navegador(logoEmpresaRaw) : null;
 
       const payloadConsolidado = {
         user_id: userId,
@@ -737,7 +753,7 @@ export default function MisEquipos() {
           SOLO se abre al presionar el botón "Editar"
          ======================================================================= */}
       <div
-        className={`fixed inset-0 z-50 transition-all duration-300 ${
+        className={`fixed inset-x-0 top-20 bottom-0 z-50 transition-all duration-300 ${
           equipoEnEdicion ? 'visible pointer-events-auto' : 'invisible pointer-events-none'
         }`}
         aria-hidden={!equipoEnEdicion}
@@ -750,17 +766,34 @@ export default function MisEquipos() {
           }`}
         />
 
-        {/* Panel lateral derecho que se desliza suavemente */}
+        {/* Panel lateral derecho que se desliza suavemente y se puede expandir/retraer */}
         <aside
-          className={`absolute inset-y-0 right-0 w-full max-w-2xl bg-white/90 backdrop-blur-2xl border-l border-white/70 shadow-[-20px_0_60px_rgba(0,32,96,0.18)] flex flex-col transition-transform duration-300 ease-out ${
+          className={`absolute inset-y-0 right-0 w-full ${
+            isDrawerExpanded ? 'max-w-6xl' : 'max-w-2xl'
+          } bg-white/90 backdrop-blur-2xl border-l border-white/70 shadow-[-20px_0_60px_rgba(0,32,96,0.18)] flex flex-col transition-all duration-300 ease-out ${
             equipoEnEdicion ? 'translate-x-0' : 'translate-x-full'
           }`}
         >
           {equipoEnEdicion && (
             <>
+              {/* Pestaña lateral en el borde izquierdo para expandir / retraer */}
+              <button
+                type="button"
+                onClick={() => setIsDrawerExpanded((prev) => !prev)}
+                title={isDrawerExpanded ? 'Retraer barra lateral' : 'Expandir barra lateral'}
+                aria-label={isDrawerExpanded ? 'Retraer barra lateral' : 'Expandir barra lateral'}
+                className="hidden sm:flex items-center gap-1.5 absolute -left-10 top-1/2 -translate-y-1/2 px-2 py-3 rounded-l-2xl bg-[#002060] hover:bg-[#1d4ed8] text-white border border-r-0 border-white/30 shadow-lg transition cursor-pointer"
+              >
+                <Icon
+                  className="w-4 h-4"
+                  strokeWidth={2.5}
+                  d={isDrawerExpanded ? 'M8.25 4.5l7.5 7.5-7.5 7.5' : 'M15.75 19.5L8.25 12l7.5-7.5'}
+                />
+              </button>
+
               {/* Cabecera del panel deslizable */}
               <div className="relative bg-linear-to-r from-[#002060] to-[#1d4ed8] text-white px-6 py-5 flex items-center justify-between gap-4">
-                <div>
+                <div className="min-w-0">
                   <span className="inline-flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-widest text-blue-200">
                     {equipoEnEdicion.status === EQUIPO_STATUS.COMPLETADO
                       ? 'Equipo Completado · Ficha y Estudio NOM-004'
@@ -771,18 +804,39 @@ export default function MisEquipos() {
                   </h2>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => setEditingId(null)}
-                  aria-label="Cerrar panel"
-                  className="w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center transition shrink-0"
-                >
-                  <Icon className="w-5 h-5" strokeWidth={2.25} d="M6 18L18 6M6 6l12 12" />
-                </button>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setIsDrawerExpanded((prev) => !prev)}
+                    title={isDrawerExpanded ? 'Retraer panel' : 'Expandir panel'}
+                    aria-label={isDrawerExpanded ? 'Retraer panel' : 'Expandir panel'}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-white/15 hover:bg-white/25 text-white text-xs font-bold transition cursor-pointer"
+                  >
+                    <Icon
+                      className="w-4 h-4"
+                      strokeWidth={2.25}
+                      d={
+                        isDrawerExpanded
+                          ? 'M9 9V4.5M9 9H4.5M9 9L3.75 3.75M9 15v4.5M9 15H4.5M9 15l-5.25 5.25M15 9h4.5M15 9V4.5M15 9l5.25-5.25M15 15h4.5M15 15v4.5m0-4.5l5.25 5.25'
+                          : 'M3.75 3.75v4.5m0-4.5h4.5m-4.5 0L9 9M3.75 20.25v-4.5m0 4.5h4.5m-4.5 0L9 15M20.25 3.75h-4.5m4.5 0v4.5m0-4.5L15 9m5.25 11.25h-4.5m4.5 0v-4.5m0 4.5L15 15'
+                      }
+                    />
+                    <span className="hidden sm:inline">{isDrawerExpanded ? 'Retraer' : 'Expandir'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setEditingId(null)}
+                    aria-label="Cerrar panel"
+                    className="w-9 h-9 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center transition cursor-pointer"
+                  >
+                    <Icon className="w-5 h-5" strokeWidth={2.25} d="M6 18L18 6M6 6l12 12" />
+                  </button>
+                </div>
               </div>
 
               {/* Cuerpo scrollable del panel deslizable */}
-              <div className="flex-1 overflow-y-auto p-6 space-y-6">
+              <div className="flex-1 overflow-y-auto overscroll-contain p-6 space-y-6">
                 {/* Miniaturas del grupo seleccionado */}
                 <div>
                   <span className="block text-[11px] font-bold uppercase tracking-wider text-slate-500 mb-2">
