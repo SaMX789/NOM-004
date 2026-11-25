@@ -1,8 +1,9 @@
 import { useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { comprimirImagen } from '../utils/imageCompressor';
 import {
   FASES,
+  escanearCarpetaDrive,
   obtenerProyectoActivo,
   registrarConIA
 } from '../services/equiposService';
@@ -14,21 +15,22 @@ const ENLACE_DRIVE_REGEX = /^https:\/\/(drive|docs)\.google\.com\/(drive\/(u\/\d
 const TEXTO_FASE = {
   [FASES.SUBIENDO]: 'Subiendo imágenes...',
   [FASES.ANALIZANDO]: 'Analizando equipo y estudio NOM-004 con IA...',
-  [FASES.GUARDANDO]: 'Guardando en Completados...'
+  [FASES.GUARDANDO]: 'Guardando en Completados...',
+  [FASES.ESCANEANDO_DRIVE]: 'Escaneando carpeta de Drive y agrupando imágenes...'
 };
 
 const RANURAS = [
   {
-    key: 'equipo',
-    titulo: 'Foto del equipo',
-    subtitulo: 'Vista general de la máquina',
+    key: 'img1',
+    titulo: 'Fotografía 1',
+    subtitulo: 'Vista del equipo o placa (cualquier orden)',
     icono:
       'M6.827 6.175A2.31 2.31 0 015.186 7.23c-.38.054-.757.112-1.134.175C2.999 7.58 2.25 8.507 2.25 9.574V18a2.25 2.25 0 002.25 2.25h15A2.25 2.25 0 0021.75 18V9.574c0-1.067-.75-1.994-1.802-2.169a47.865 47.865 0 00-1.134-.175 2.31 2.31 0 01-1.64-1.055l-.822-1.316a2.192 2.192 0 00-1.736-1.039 48.774 48.774 0 00-5.232 0 2.192 2.192 0 00-1.736 1.039l-.821 1.316zM16.5 12.75a4.5 4.5 0 11-9 0 4.5 4.5 0 019 0z'
   },
   {
-    key: 'placa',
-    titulo: 'Foto de la placa',
-    subtitulo: 'Placa de datos técnicos',
+    key: 'img2',
+    titulo: 'Fotografía 2 (opcional)',
+    subtitulo: 'Placa de datos o vista alternativa',
     icono:
       'M3.75 4.875c0-.621.504-1.125 1.125-1.125h14.25c.621 0 1.125.504 1.125 1.125v14.25c0 .621-.504 1.125-1.125 1.125H4.875A1.125 1.125 0 013.75 19.125V4.875zM7.5 8.25h9m-9 3.75h9m-9 3.75h5.25'
   }
@@ -47,9 +49,10 @@ const crearItemRanura = (archivo, nombreOriginal, slotIndex) => ({
 
 export default function Analisisdatos() {
   const { userId } = useAuth();
+  const navigate = useNavigate();
 
-  // Estudio activo: de aquí sale el fk_evaluacion con el que se guardan los equipos
-  const [proyecto] = useState(() => obtenerProyectoActivo());
+  // Estudio activo validado contra el usuario autenticado actual
+  const proyecto = obtenerProyectoActivo(userId);
 
   const [nombre, setNombre] = useState('');
   const [descripcion, setDescripcion] = useState('');
@@ -187,13 +190,45 @@ export default function Analisisdatos() {
     }
   };
 
-  const handleImportarDrive = (e) => {
+  const handleImportarDrive = async (e) => {
     e.preventDefault();
-    if (!ENLACE_DRIVE_REGEX.test(driveLink.trim())) {
-      showToast('El enlace no parece ser de Google Drive.', 'error');
+    const limpio = driveLink.trim();
+    if (!ENLACE_DRIVE_REGEX.test(limpio) && !/^[a-zA-Z0-9_-]{25,}$/.test(limpio)) {
+      showToast('El enlace no parece ser una carpeta válida de Google Drive.', 'error');
       return;
     }
-    showToast('Enlace válido. La importación desde Drive estará disponible pronto.', 'info');
+    if (!proyecto?.evaluacion_id) {
+      showToast('Selecciona primero un estudio en Datos Empresariales.', 'error');
+      return;
+    }
+
+    setErrorRegistro(null);
+    setFase(FASES.ESCANEANDO_DRIVE);
+    try {
+      const resultado = await escanearCarpetaDrive({
+        url: limpio,
+        fkEvaluacion: proyecto.evaluacion_id,
+        userId
+      });
+
+      if (resultado.totalImagenes === 0) {
+        showToast('La carpeta de Drive no contiene imágenes o no tiene permisos de lectura.', 'warning');
+        return;
+      }
+
+      showToast(
+        `¡Drive escaneado! ${resultado.totalImagenes} imagen(es) separadas en ${resultado.totalGrupos} grupo(s).`,
+        'success'
+      );
+      setDriveLink('');
+      navigate('/mis-equipos');
+    } catch (error) {
+      console.error('Error al importar carpeta de Drive:', error);
+      setErrorRegistro(error.message || 'No se pudo escanear la carpeta de Drive.');
+      showToast(error.message || 'No se pudo escanear la carpeta de Drive.', 'error');
+    } finally {
+      setFase(null);
+    }
   };
 
   // Estilos "glass" reutilizables

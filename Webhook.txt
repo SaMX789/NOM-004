@@ -35,11 +35,6 @@
               "type": "image",
               "imageUrl": "={{ $json.body.imagenes[0] }}",
               "imageDetail": "auto"
-            },
-            {
-              "type": "image",
-              "imageUrl": "={{ $json.body.imagenes[1] || $json.body.imagenes[0] }}",
-              "imageDetail": "auto"
             }
           ]
         },

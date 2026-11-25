@@ -37,6 +37,7 @@ CREATE TABLE public.equipos (
   fecha_insercion timestamp with time zone NOT NULL DEFAULT now(),
   identificacion character varying,
   area character varying,
+  llenado boolean DEFAULT false,
   CONSTRAINT equipos_pkey PRIMARY KEY (id),
   CONSTRAINT equipos_fk_evaluacion_fkey FOREIGN KEY (fk_evaluacion) REFERENCES public.evaluaciones_norma04(id)
 );

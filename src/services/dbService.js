@@ -42,8 +42,8 @@ const adaptar = (fila) => {
     fk_evaluacion: fila.fk_evaluacion,
     equipo: fila.nombre_equipo ?? '',
     descripcion_manual: fila.descripcion_equipo ?? '',
-    identificacion: metaOpcional.identificacion,
-    departamento: metaOpcional.departamento,
+    identificacion: fila.folio || metaOpcional.identificacion || '',
+    departamento: fila.area || metaOpcional.departamento || '',
     imagenes,
     imagenes_urls: imagenes.map((img) => img.url_publica),
     status: ultimoAnalisis ? EQUIPO_STATUS.COMPLETADO : EQUIPO_STATUS.BORRADOR,
@@ -82,7 +82,9 @@ export const dbService = {
       .from('equipos')
       .update({
         nombre_equipo: (equipoLocal.equipo ?? '').trim(),
-        descripcion_equipo: (equipoLocal.descripcion_manual ?? '').trim()
+        descripcion_equipo: (equipoLocal.descripcion_manual ?? '').trim(),
+        folio: (equipoLocal.identificacion ?? '').trim(),
+        area: (equipoLocal.departamento ?? '').trim()
       })
       .eq('id', equipoLocal.id);
     if (error) throw aError(error, 'actualizar el equipo');

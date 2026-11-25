@@ -1,7 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Link } from 'react-router-dom';
 import { dbService, EQUIPO_STATUS } from '../services/dbService';
-import { analizarConIA, obtenerProyectoActivo } from '../services/equiposService';
+import {
+  analizarConIA,
+  clasificarImagenesDeGrupo,
+  elegirImagenUnicaParaIA,
+  extraerNombreRefDeArchivo,
+  guardarLoteDriveLocal,
+  obtenerLoteDriveLocal,
+  obtenerProyectoActivo,
+  procesarGrupoLocalConIA
+} from '../services/equiposService';
 import { generarDocumentoWord } from '../services/n8nService';
 import { useAuth } from '../context/AuthContext';
 import NotificationToast, { useNotification } from '../components/NotificationToast';
@@ -48,24 +58,35 @@ const IMAGENES_DRIVE_DEMO = [
   }
 ];
 
-// Extrae las imágenes detalladas ({ id, url, nombre }) de un equipo proveniente de Supabase
+// Extrae las imágenes detalladas ({ id, url, nombre, placa, es_alternativa, file_id, origen }) de un equipo
 const extraerImagenesDetalle = (eq) => {
+  if (Array.isArray(eq.imagenes_detalle) && eq.imagenes_detalle.length > 0) {
+    return clasificarImagenesDeGrupo(eq.imagenes_detalle.slice(0, 2));
+  }
   if (Array.isArray(eq.imagenes) && eq.imagenes.length > 0) {
-    return eq.imagenes.slice(0, 2).map((img, idx) => ({
-      id: img.id || `${eq.id}-img-${idx}`,
-      url: img.url_publica,
-      nombre: img.nombre_archivo || `Imagen_${idx + 1}.jpg`
-    }));
+    return clasificarImagenesDeGrupo(
+      eq.imagenes.slice(0, 2).map((img, idx) => ({
+        id: img.file_id || img.id || `${eq.id}-img-${idx}`,
+        file_id: img.file_id || null,
+        url: img.url_publica || img.url,
+        nombre: img.nombre_archivo || img.nombre || `Imagen_${idx + 1}.jpg`,
+        placa: Boolean(img.placa),
+        es_alternativa: Boolean(img.es_alternativa),
+        origen: img.origen || 'supabase'
+      }))
+    );
   }
   const urls = Array.isArray(eq.imagenes_urls) ? eq.imagenes_urls : [];
-  return urls.slice(0, 2).map((url, idx) => {
-    const segmento = typeof url === 'string' ? url.split('/').pop() : '';
-    return {
-      id: `${eq.id}-img-${idx}`,
-      url,
-      nombre: segmento || `Imagen_${idx + 1}.jpg`
-    };
-  });
+  return clasificarImagenesDeGrupo(
+    urls.slice(0, 2).map((url, idx) => {
+      const segmento = typeof url === 'string' ? url.split('/').pop() : '';
+      return {
+        id: `${eq.id}-img-${idx}`,
+        url,
+        nombre: segmento || `Imagen_${idx + 1}.jpg`
+      };
+    })
+  );
 };
 
 // Convertidor asíncrono de imágenes de Supabase Storage a Base64 en el navegador (para Fase 3: Word)
@@ -100,8 +121,8 @@ const getNivelBadgeClass = (valor) => {
 export default function MisEquipos() {
   const { userId } = useAuth();
 
-  // Estudio activo (lo define Datos Empresariales al presionar "Continuar / Entrar")
-  const [proyecto] = useState(() => obtenerProyectoActivo());
+  // Estudio activo validado contra el usuario autenticado actual
+  const proyecto = obtenerProyectoActivo(userId);
   const fkEvaluacion = proyecto?.evaluacion_id ?? null;
 
   const [equipos, setEquipos] = useState([]);
@@ -140,29 +161,35 @@ export default function MisEquipos() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [editingId, previewImage]);
 
-  // Bloquear el scroll de la página de fondo mientras el panel lateral o el visor de imagen estén abiertos
+  // Bloquear el scroll de la página de fondo mientras el panel lateral o el visor de imagen estén abiertos.
+  // Nota: Solo se aplica a documentElement (<html>) para no romper `position: sticky` del Navbar dentro de <body>.
   useEffect(() => {
     if (!editingId && !previewImage) return;
-    const prevBodyOverflow = document.body.style.overflow;
     const prevHtmlOverflow = document.documentElement.style.overflow;
-    document.body.style.overflow = 'hidden';
     document.documentElement.style.overflow = 'hidden';
 
     return () => {
-      document.body.style.overflow = prevBodyOverflow;
       document.documentElement.style.overflow = prevHtmlOverflow;
     };
   }, [editingId, previewImage]);
 
-  // Carga inicial desde Supabase: equipos del estudio activo y registro de sus imágenes en la lista de Drive
+  // Carga inicial desde Supabase + hidratación del lote local de Drive (para revisar/reacomodar antes de subir a Supabase)
   useEffect(() => {
     if (!fkEvaluacion) return;
     let cancelado = false;
 
+    const loteLocal = obtenerLoteDriveLocal(userId, fkEvaluacion);
+    const borradoresLocalesGuardados = Array.isArray(loteLocal?.borradoresLocales)
+      ? loteLocal.borradoresLocales
+      : [];
+    const poolDriveGuardado = Array.isArray(loteLocal?.drivePool) && loteLocal.drivePool.length > 0
+      ? loteLocal.drivePool
+      : [];
+
     dbService.obtenerPorEvaluacion(fkEvaluacion)
       .then((lista) => {
         if (cancelado) return;
-        const normalizados = lista.map((eq) => {
+        const normalizadosRemotos = lista.map((eq) => {
           const detalle = extraerImagenesDetalle(eq);
           return {
             ...eq,
@@ -170,13 +197,32 @@ export default function MisEquipos() {
             imagenes_urls: detalle.map((d) => d.url)
           };
         });
-        setEquipos(normalizados);
 
-        // Todas las imágenes de los equipos también existen en la lista de Drive (dejan su "huella" transparente mientras estén asignadas)
-        const imagenesDeEquipos = normalizados.flatMap((eq) => eq.imagenes_detalle);
+        // Filtrar borradores locales cuyas imágenes ya hayan sido subidas y completadas en Supabase
+        const idsImagenesRemotas = new Set(
+          normalizadosRemotos.flatMap((eq) =>
+            (eq.imagenes_detalle || []).map((img) => img.id || img.file_id).filter(Boolean)
+          )
+        );
+        const borradoresLocalesVigentes = borradoresLocalesGuardados.filter((loc) => {
+          const imgsLoc = loc.imagenes_detalle || [];
+          if (imgsLoc.length === 0) return true;
+          return !imgsLoc.every((img) => idsImagenesRemotas.has(img.id) || idsImagenesRemotas.has(img.file_id));
+        });
+
+        setEquipos([...borradoresLocalesVigentes, ...normalizadosRemotos]);
+
+        // Unir imágenes del lote de Drive + imágenes de equipos en Supabase (o demo si no hay nada en Drive todavía)
+        const imagenesDeEquipos = [
+          ...poolDriveGuardado,
+          ...borradoresLocalesVigentes.flatMap((eq) => eq.imagenes_detalle || []),
+          ...normalizadosRemotos.flatMap((eq) => eq.imagenes_detalle || [])
+        ];
+
         setDrivePool((prev) => {
+          const base = imagenesDeEquipos.length > 0 ? imagenesDeEquipos : prev;
           const mapa = new Map();
-          [...imagenesDeEquipos, ...prev].forEach((img) => {
+          base.forEach((img) => {
             if (img?.url && !mapa.has(img.id)) {
               mapa.set(img.id, img);
             }
@@ -188,7 +234,20 @@ export default function MisEquipos() {
       .finally(() => { if (!cancelado) setIsLoading(false); });
 
     return () => { cancelado = true; };
-  }, [fkEvaluacion, showToast]);
+  }, [fkEvaluacion, userId, showToast]);
+
+  // Persistir automáticamente en localStorage cualquier reacomodo de los grupos locales de Drive
+  useEffect(() => {
+    if (!userId || !fkEvaluacion || isLoading) return;
+    const borradoresLocales = equipos.filter((eq) => eq.esLocal && eq.status !== EQUIPO_STATUS.COMPLETADO);
+    const poolReal = drivePool.filter((img) => !String(img.id).startsWith('drive-demo-'));
+    if (borradoresLocales.length > 0 || poolReal.length > 0) {
+      guardarLoteDriveLocal(userId, fkEvaluacion, {
+        drivePool: poolReal,
+        borradoresLocales
+      });
+    }
+  }, [equipos, drivePool, userId, fkEvaluacion, isLoading]);
 
   const borradores = equipos.filter(eq => eq.status !== EQUIPO_STATUS.COMPLETADO);
   const completados = equipos.filter(eq => eq.status === EQUIPO_STATUS.COMPLETADO);
@@ -249,7 +308,7 @@ export default function MisEquipos() {
         if (eq.id !== grupoId) return eq;
         const actual = eq.imagenes_detalle || [];
         imagenDevuelta = actual.find((img) => img.id === imageId) || null;
-        const restantes = actual.filter((img) => img.id !== imageId);
+        const restantes = clasificarImagenesDeGrupo(actual.filter((img) => img.id !== imageId));
         return {
           ...eq,
           imagenes_detalle: restantes,
@@ -333,19 +392,23 @@ export default function MisEquipos() {
 
       return prev.map((eq) => {
         if (eq.id === targetGroupId) {
+          const clasificadas = clasificarImagenesDeGrupo(imagenesDestino);
+          const refInferido = eq.nombre_ref || extraerNombreRefDeArchivo(clasificadas[0]?.nombre || '');
           return {
             ...eq,
-            imagenes_detalle: imagenesDestino,
-            imagenes_urls: imagenesDestino.map((i) => i.url)
+            nombre_ref: refInferido,
+            imagenes_detalle: clasificadas,
+            imagenes_urls: clasificadas.map((i) => i.url)
           };
         }
         if (sourceGroupId && eq.id === sourceGroupId) {
           const restantes = (eq.imagenes_detalle || []).filter((img) => img.id !== image.id);
           if (imagenDesplazada) restantes.push(imagenDesplazada);
+          const clasificadasRestantes = clasificarImagenesDeGrupo(restantes);
           return {
             ...eq,
-            imagenes_detalle: restantes,
-            imagenes_urls: restantes.map((i) => i.url)
+            imagenes_detalle: clasificadasRestantes,
+            imagenes_urls: clasificadasRestantes.map((i) => i.url)
           };
         }
         return eq;
@@ -441,25 +504,69 @@ export default function MisEquipos() {
     }
   };
 
-  // --- LÓGICA UNITARIA DE ANÁLISIS UNIFICADO CON IA (IMÁGENES + TEXTO OPCIONAL -> COMPLETADOS) ---
+  // --- LÓGICA UNITARIA DE ANÁLISIS UNIFICADO CON IA (1 SOLA IMAGEN + NOMBRE_REF -> COMPLETADOS) ---
   const procesarUnEquipoProfundo = async (equipoActual) => {
-    const detalle = equipoActual.imagenes_detalle || extraerImagenesDetalle(equipoActual);
+    const detalle = clasificarImagenesDeGrupo(
+      equipoActual.imagenes_detalle || extraerImagenesDetalle(equipoActual)
+    );
     const urls = detalle.map((d) => d.url).filter(Boolean);
 
     if (urls.length === 0) {
       throw new Error('Arrastra al menos 1 imagen al grupo antes de analizar.');
     }
 
-    // 1. Llamar al webhook unificado de n8n enviando las URLs del grupo y cualquier nombre/descripción preliminar
+    // Caso A: Grupo local de Drive (o creado con "+"):
+    // Recién ahora optimiza las imágenes (≤ 500 KB), las sube a Supabase Storage,
+    // envía SOLO 1 imagen a n8n (la placa si existe, o la principal) + nombre_ref y guarda en Completados.
+    if (equipoActual.esLocal) {
+      const creado = await procesarGrupoLocalConIA({
+        grupo: { ...equipoActual, imagenes_detalle: detalle },
+        userId,
+        fkEvaluacion
+      });
+
+      const listaActualizada = await dbService.obtenerPorEvaluacion(fkEvaluacion);
+      const registroRemoto = listaActualizada.find((r) => r.id === creado.id);
+      const detalleConIdsDrive = clasificarImagenesDeGrupo(
+        (creado.imagenesSubidas || detalle).map((img, idx) => ({
+          ...img,
+          id: detalle[idx]?.id || img.file_id || img.id,
+          url: img.url_publica || img.url,
+          nombre: img.nombre_archivo || img.nombre
+        }))
+      );
+
+      const fusionadoLocal = {
+        ...(registroRemoto || equipoActual),
+        id: creado.id,
+        esLocal: false,
+        status: EQUIPO_STATUS.COMPLETADO,
+        imagenes_detalle: detalleConIdsDrive,
+        imagenes_urls: detalleConIdsDrive.map((d) => d.url)
+      };
+
+      setEquipos((prev) =>
+        prev.map((eq) => (eq.id === equipoActual.id ? fusionadoLocal : eq))
+      );
+      return fusionadoLocal;
+    }
+
+    // Caso B: Equipo borrador ya existente en Supabase:
+    // Regla de ahorro de tokens: elegir SOLO la foto con `placa: true` (o la principal si no hay placa) + nombre_ref
+    const imagenElegida = elegirImagenUnicaParaIA(detalle) || detalle[0];
+    const nombreRef =
+      (equipoActual.equipo || '').trim() ||
+      (equipoActual.nombre_ref || '').trim() ||
+      extraerNombreRefDeArchivo(detalle[0]?.nombre || '');
+
     const resultadoIA = await analizarConIA({
-      imagenes: urls,
+      imagenes: [imagenElegida.url],
       datos_usuario: {
-        nombre: (equipoActual.equipo || '').trim(),
+        nombre: nombreRef,
         descripcion: (equipoActual.descripcion_manual || '').trim()
       }
     });
 
-    // 2. Actualizar nombre y descripción definitivos en la tabla `equipos`
     await dbService.guardarBorrador({
       ...equipoActual,
       equipo: resultadoIA.nombre,
@@ -472,7 +579,6 @@ export default function MisEquipos() {
       return copia;
     });
 
-    // 3. Guardar riesgos y matriz en `analisis_equipos` -> pasa directo a 'Completados'
     const completadoEnDb = await dbService.marcarCompletado(equipoActual.id, {
       riesgos: resultadoIA.riesgos || {},
       matriz: resultadoIA.matriz || []
@@ -500,7 +606,7 @@ export default function MisEquipos() {
 
     for (const eq of listaBorradores) {
       const urls = (eq.imagenes_detalle || eq.imagenes_urls || []);
-      if (urls.length > 0 && !eq.esLocal) {
+      if (urls.length > 0) {
         listos.push(eq);
       } else {
         incompletos.push(eq);
@@ -513,9 +619,7 @@ export default function MisEquipos() {
         incompletos.forEach(eq => {
           next[eq.id] = {
             state: 'error',
-            error: eq.esLocal
-              ? 'Este grupo local aún no está sincronizado en Supabase.'
-              : 'Agrega al menos 1 imagen al grupo antes de analizar.'
+            error: 'Agrega al menos 1 imagen al grupo antes de analizar.'
           };
         });
         return next;
@@ -523,7 +627,7 @@ export default function MisEquipos() {
     }
 
     if (listos.length === 0) {
-      showToast('No hay grupos con imágenes sincronizadas listos para analizar.', 'error');
+      showToast('Agrega al menos 1 imagen a los grupos antes de analizar.', 'error');
       return;
     }
 
@@ -726,10 +830,10 @@ export default function MisEquipos() {
           LIGHTBOX · VISOR DE IMAGEN EN GRANDE CON SU NOMBRE REAL DEBAJO
           Se abre al dar clic sobre cualquier imagen y se cierra al dar clic en el desenfoque
          ======================================================================= */}
-      {previewImage && (
+      {previewImage && createPortal(
         <div
           onClick={() => setPreviewImage(null)}
-          className="fixed inset-0 z-[70] bg-slate-950/60 backdrop-blur-md flex flex-col items-center justify-center p-4 cursor-zoom-out animate-fadeIn"
+          className="fixed inset-0 z-[80] bg-slate-950/60 backdrop-blur-md flex flex-col items-center justify-center p-4 cursor-zoom-out animate-fadeIn"
         >
           <div className="flex flex-col items-center max-w-4xl w-full">
             <img
@@ -745,35 +849,37 @@ export default function MisEquipos() {
               Haz clic en cualquier parte del fondo desenfocado para regresar
             </span>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
 
       {/* =======================================================================
           VENTANA LATERAL DESLIZABLE (SLIDE-OVER DRAWER)
-          SOLO se abre al presionar el botón "Editar"
+          SOLO se abre al presionar el botón "Editar" y cubre por encima del Navbar
          ======================================================================= */}
-      <div
-        className={`fixed inset-x-0 top-20 bottom-0 z-50 transition-all duration-300 ${
-          equipoEnEdicion ? 'visible pointer-events-auto' : 'invisible pointer-events-none'
-        }`}
-        aria-hidden={!equipoEnEdicion}
-      >
-        {/* Fondo desenfocado (clic afuera cierra la ventana) */}
+      {createPortal(
         <div
-          onClick={() => setEditingId(null)}
-          className={`absolute inset-0 bg-slate-950/45 backdrop-blur-md transition-opacity duration-300 ${
-            equipoEnEdicion ? 'opacity-100' : 'opacity-0'
+          className={`fixed inset-0 z-[70] font-body text-slate-800 transition-all duration-300 ${
+            equipoEnEdicion ? 'visible pointer-events-auto' : 'invisible pointer-events-none'
           }`}
-        />
-
-        {/* Panel lateral derecho que se desliza suavemente y se puede expandir/retraer */}
-        <aside
-          className={`absolute inset-y-0 right-0 w-full ${
-            isDrawerExpanded ? 'max-w-6xl' : 'max-w-2xl'
-          } bg-white/90 backdrop-blur-2xl border-l border-white/70 shadow-[-20px_0_60px_rgba(0,32,96,0.18)] flex flex-col transition-all duration-300 ease-out ${
-            equipoEnEdicion ? 'translate-x-0' : 'translate-x-full'
-          }`}
+          aria-hidden={!equipoEnEdicion}
         >
+          {/* Fondo desenfocado que cubre toda la pantalla incluyendo el Navbar (clic afuera cierra el panel) */}
+          <div
+            onClick={() => setEditingId(null)}
+            className={`absolute inset-0 bg-slate-950/45 backdrop-blur-md transition-opacity duration-300 ${
+              equipoEnEdicion ? 'opacity-100' : 'opacity-0'
+            }`}
+          />
+
+          {/* Panel lateral derecho a altura completa (inset-y-0) por encima del Navbar */}
+          <aside
+            className={`absolute inset-y-0 right-0 w-full ${
+              isDrawerExpanded ? 'max-w-6xl' : 'max-w-2xl'
+            } bg-white/95 backdrop-blur-2xl border-l border-white/70 shadow-[-20px_0_60px_rgba(0,32,96,0.18)] flex flex-col transition-all duration-300 ease-out ${
+              equipoEnEdicion ? 'translate-x-0' : 'translate-x-full'
+            }`}
+          >
           {equipoEnEdicion && (
             <>
               {/* Pestaña lateral en el borde izquierdo para expandir / retraer */}
@@ -1065,7 +1171,9 @@ export default function MisEquipos() {
             </>
           )}
         </aside>
-      </div>
+        </div>,
+        document.body
+      )}
 
       {/* =======================================================================
           ENCABEZADO AZUL ARRIBA (EN LA MISMA POSICIÓN QUE EN ANALISISDATOS)
@@ -1366,9 +1474,12 @@ export default function MisEquipos() {
                                   <span className="inline-flex items-center gap-1.5 text-[11px] font-black uppercase tracking-wider text-[#002060] bg-[#002060]/10 px-3 py-1 rounded-full shrink-0">
                                     Grupo #{index + 1}
                                   </span>
-                                  {item.equipo && (
-                                    <span className="text-xs font-bold text-slate-700 truncate" title={item.equipo}>
-                                      {item.equipo}
+                                  {(item.equipo || item.nombre_ref) && (
+                                    <span
+                                      className="text-xs font-bold text-slate-700 truncate capitalize"
+                                      title={item.equipo || item.nombre_ref}
+                                    >
+                                      {item.equipo || item.nombre_ref}
                                     </span>
                                   )}
                                 </div>
@@ -1448,8 +1559,20 @@ export default function MisEquipos() {
                                         <span className="block text-[10px] font-bold text-white truncate">
                                           {imgObj.nombre}
                                         </span>
-                                        <span className="block text-[9px] text-blue-200 font-medium">
-                                          {etiquetasFoto[slotIdx]}
+                                        <span
+                                          className={`inline-block text-[9px] font-bold px-1.5 py-0.2 rounded ${
+                                            imgObj.placa
+                                              ? 'bg-amber-400/90 text-slate-950'
+                                              : imgObj.es_alternativa
+                                                ? 'text-sky-200'
+                                                : 'text-blue-200'
+                                          }`}
+                                        >
+                                          {imgObj.placa
+                                            ? 'Placa · Se envía a IA'
+                                            : imgObj.es_alternativa
+                                              ? 'Vista alternativa'
+                                              : 'Foto del equipo'}
                                         </span>
                                       </div>
                                     </div>

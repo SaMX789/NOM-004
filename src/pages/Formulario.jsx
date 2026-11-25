@@ -849,7 +849,7 @@ export default function Formulario() {
     try {
       const { error } = await supabase
         .from('evaluaciones_norma04')
-        .insert({ fk_cliente: cliente.id, titulo_proyecto: tituloLimpio, estado: 'En Borrador' });
+        .insert({ fk_cliente: cliente.id, titulo_proyecto: tituloLimpio });
       if (error) throw error;
 
       showToast(`Estudio "${tituloLimpio}" creado.`, 'success');
@@ -864,11 +864,12 @@ export default function Formulario() {
     }
   };
 
-  // Guarda el proyecto activo y pasa al Análisis de Riesgo de Maquinaria
+  // Guarda el proyecto activo (vinculado al user_id del cliente) y pasa al Análisis de Riesgo de Maquinaria
   const entrarAEstudio = (cliente, estudio) => {
     localStorage.setItem(
       'proyecto_activo',
       JSON.stringify({
+        user_id: cliente.user_id,
         cliente_id: cliente.id,
         evaluacion_id: estudio.id,
         titulo_proyecto: estudio.titulo_proyecto,
