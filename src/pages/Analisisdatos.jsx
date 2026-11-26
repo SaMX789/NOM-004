@@ -207,17 +207,16 @@ export default function Analisisdatos() {
     try {
       const resultado = await escanearCarpetaDrive({
         url: limpio,
-        fkEvaluacion: proyecto.evaluacion_id,
-        userId
+        fkEvaluacion: proyecto.evaluacion_id
       });
 
-      if (resultado.totalImagenes === 0) {
-        showToast('La carpeta de Drive no contiene imágenes o no tiene permisos de lectura.', 'warning');
+      if (resultado.totalGrupos === 0) {
+        showToast('La carpeta de Drive no contiene imágenes nuevas o no tiene permisos de lectura.', 'warning');
         return;
       }
 
       showToast(
-        `¡Drive escaneado! ${resultado.totalImagenes} imagen(es) separadas en ${resultado.totalGrupos} grupo(s).`,
+        `¡Revisión exitosa! ${resultado.totalGrupos} grupo(s) detectados (${resultado.nuevosRegistrados} nuevos registrados en Supabase).`,
         'success'
       );
       setDriveLink('');

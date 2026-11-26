@@ -4,13 +4,13 @@ import { Link } from 'react-router-dom';
 import { dbService, EQUIPO_STATUS } from '../services/dbService';
 import {
   analizarConIA,
+  asegurarImagenesEnSupabaseStorage,
   clasificarImagenesDeGrupo,
   elegirImagenUnicaParaIA,
+  esUrlPublicaSupabase,
   extraerNombreRefDeArchivo,
-  guardarLoteDriveLocal,
-  obtenerLoteDriveLocal,
-  obtenerProyectoActivo,
-  procesarGrupoLocalConIA
+  obtenerImagenDesdeApiDrive,
+  obtenerProyectoActivo
 } from '../services/equiposService';
 import { generarDocumentoWord } from '../services/n8nService';
 import { useAuth } from '../context/AuthContext';
@@ -58,7 +58,7 @@ const IMAGENES_DRIVE_DEMO = [
   }
 ];
 
-// Extrae las imágenes detalladas ({ id, url, nombre, placa, es_alternativa, file_id, origen }) de un equipo
+// Extrae las imágenes detalladas ({ id, db_id, url, url_publica, nombre, placa, es_alternativa, file_id, origen }) de un equipo
 const extraerImagenesDetalle = (eq) => {
   if (Array.isArray(eq.imagenes_detalle) && eq.imagenes_detalle.length > 0) {
     return clasificarImagenesDeGrupo(eq.imagenes_detalle.slice(0, 2));
@@ -66,9 +66,11 @@ const extraerImagenesDetalle = (eq) => {
   if (Array.isArray(eq.imagenes) && eq.imagenes.length > 0) {
     return clasificarImagenesDeGrupo(
       eq.imagenes.slice(0, 2).map((img, idx) => ({
-        id: img.file_id || img.id || `${eq.id}-img-${idx}`,
+        id: img.id || img.file_id || `${eq.id}-img-${idx}`,
+        db_id: typeof img.id === 'number' ? img.id : null,
         file_id: img.file_id || null,
-        url: img.url_publica || img.url,
+        url: img.url_publica || img.url || '',
+        url_publica: img.url_publica || img.url || '',
         nombre: img.nombre_archivo || img.nombre || `Imagen_${idx + 1}.jpg`,
         placa: Boolean(img.placa),
         es_alternativa: Boolean(img.es_alternativa),
@@ -82,7 +84,9 @@ const extraerImagenesDetalle = (eq) => {
       const segmento = typeof url === 'string' ? url.split('/').pop() : '';
       return {
         id: `${eq.id}-img-${idx}`,
+        db_id: null,
         url,
+        url_publica: url,
         nombre: segmento || `Imagen_${idx + 1}.jpg`
       };
     })
@@ -173,23 +177,15 @@ export default function MisEquipos() {
     };
   }, [editingId, previewImage]);
 
-  // Carga inicial desde Supabase + hidratación del lote local de Drive (para revisar/reacomodar antes de subir a Supabase)
+  // Carga inicial directamente desde Supabase + descarga de miniaturas de Drive desde `GET /api/images/:id` con Bearer Token
   useEffect(() => {
     if (!fkEvaluacion) return;
     let cancelado = false;
 
-    const loteLocal = obtenerLoteDriveLocal(userId, fkEvaluacion);
-    const borradoresLocalesGuardados = Array.isArray(loteLocal?.borradoresLocales)
-      ? loteLocal.borradoresLocales
-      : [];
-    const poolDriveGuardado = Array.isArray(loteLocal?.drivePool) && loteLocal.drivePool.length > 0
-      ? loteLocal.drivePool
-      : [];
-
     dbService.obtenerPorEvaluacion(fkEvaluacion)
-      .then((lista) => {
+      .then(async (lista) => {
         if (cancelado) return;
-        const normalizadosRemotos = lista.map((eq) => {
+        const normalizados = lista.map((eq) => {
           const detalle = extraerImagenesDetalle(eq);
           return {
             ...eq,
@@ -198,56 +194,69 @@ export default function MisEquipos() {
           };
         });
 
-        // Filtrar borradores locales cuyas imágenes ya hayan sido subidas y completadas en Supabase
-        const idsImagenesRemotas = new Set(
-          normalizadosRemotos.flatMap((eq) =>
-            (eq.imagenes_detalle || []).map((img) => img.id || img.file_id).filter(Boolean)
-          )
-        );
-        const borradoresLocalesVigentes = borradoresLocalesGuardados.filter((loc) => {
-          const imgsLoc = loc.imagenes_detalle || [];
-          if (imgsLoc.length === 0) return true;
-          return !imgsLoc.every((img) => idsImagenesRemotas.has(img.id) || idsImagenesRemotas.has(img.file_id));
-        });
+        setEquipos(normalizados);
 
-        setEquipos([...borradoresLocalesVigentes, ...normalizadosRemotos]);
-
-        // Unir imágenes del lote de Drive + imágenes de equipos en Supabase (o demo si no hay nada en Drive todavía)
-        const imagenesDeEquipos = [
-          ...poolDriveGuardado,
-          ...borradoresLocalesVigentes.flatMap((eq) => eq.imagenes_detalle || []),
-          ...normalizadosRemotos.flatMap((eq) => eq.imagenes_detalle || [])
-        ];
-
+        const imagenesDeEquipos = normalizados.flatMap((eq) => eq.imagenes_detalle || []);
         setDrivePool((prev) => {
           const base = imagenesDeEquipos.length > 0 ? imagenesDeEquipos : prev;
           const mapa = new Map();
           base.forEach((img) => {
-            if (img?.url && !mapa.has(img.id)) {
+            if (img?.id && !mapa.has(img.id)) {
               mapa.set(img.id, img);
             }
           });
           return Array.from(mapa.values());
         });
+
+        // Para todas las imágenes con `origen === 'drive'` que aún no estén en Supabase Storage,
+        // pedirlas al endpoint del VPS (`GET /api/images/:id`) con el Bearer Token
+        const pendientesDrive = imagenesDeEquipos.filter(
+          (img) =>
+            img.origen === 'drive' &&
+            (img.db_id || typeof img.id === 'number') &&
+            !esUrlPublicaSupabase(img.url) &&
+            !String(img.url || '').startsWith('blob:')
+        );
+
+        for (const img of pendientesDrive) {
+          if (cancelado) break;
+          const dbId = img.db_id || img.id;
+          try {
+            const descargada = await obtenerImagenDesdeApiDrive(dbId, img.file_id);
+            if (cancelado || !descargada?.objectUrl) continue;
+
+            setEquipos((prev) =>
+              prev.map((eq) => {
+                const tieneImg = (eq.imagenes_detalle || []).some(
+                  (i) => (i.db_id || i.id) === dbId
+                );
+                if (!tieneImg) return eq;
+                const nuevoDetalle = (eq.imagenes_detalle || []).map((i) =>
+                  (i.db_id || i.id) === dbId ? { ...i, url: descargada.objectUrl } : i
+                );
+                return {
+                  ...eq,
+                  imagenes_detalle: nuevoDetalle,
+                  imagenes_urls: nuevoDetalle.map((d) => d.url)
+                };
+              })
+            );
+
+            setDrivePool((prev) =>
+              prev.map((i) =>
+                (i.db_id || i.id) === dbId ? { ...i, url: descargada.objectUrl } : i
+              )
+            );
+          } catch (err) {
+            console.warn(`No se pudo cargar miniatura Drive #${dbId}:`, err.message);
+          }
+        }
       })
       .catch((error) => { if (!cancelado) showToast(error.message, 'error'); })
       .finally(() => { if (!cancelado) setIsLoading(false); });
 
     return () => { cancelado = true; };
-  }, [fkEvaluacion, userId, showToast]);
-
-  // Persistir automáticamente en localStorage cualquier reacomodo de los grupos locales de Drive
-  useEffect(() => {
-    if (!userId || !fkEvaluacion || isLoading) return;
-    const borradoresLocales = equipos.filter((eq) => eq.esLocal && eq.status !== EQUIPO_STATUS.COMPLETADO);
-    const poolReal = drivePool.filter((img) => !String(img.id).startsWith('drive-demo-'));
-    if (borradoresLocales.length > 0 || poolReal.length > 0) {
-      guardarLoteDriveLocal(userId, fkEvaluacion, {
-        drivePool: poolReal,
-        borradoresLocales
-      });
-    }
-  }, [equipos, drivePool, userId, fkEvaluacion, isLoading]);
+  }, [fkEvaluacion, showToast]);
 
   const borradores = equipos.filter(eq => eq.status !== EQUIPO_STATUS.COMPLETADO);
   const completados = equipos.filter(eq => eq.status === EQUIPO_STATUS.COMPLETADO);
@@ -276,26 +285,24 @@ export default function MisEquipos() {
 
   // --- GESTIÓN VISUAL DE GRUPOS E IMÁGENES (CREAR GRUPO VACÍO, QUITAR A DRIVE, ARRASTRAR Y SOLTAR) ---
 
-  // Botón "+" al lado de "Grupos en borrador": crea un grupo vacío listo para recibir imágenes
-  const handleCrearGrupoVacio = () => {
-    const nuevoId = `grupo-local-${Date.now()}`;
-    const nuevoGrupo = {
-      id: nuevoId,
-      esLocal: true,
-      fk_evaluacion: fkEvaluacion,
-      equipo: '',
-      descripcion_manual: '',
-      identificacion: '',
-      departamento: '',
-      imagenes: [],
-      imagenes_detalle: [],
-      imagenes_urls: [],
-      status: EQUIPO_STATUS.BORRADOR,
-      riesgos: null,
-      matriz: null
-    };
-    setEquipos((prev) => [...prev, nuevoGrupo]);
-    showToast('Grupo vacío creado. Arrastra imágenes desde la lista o desde otro grupo.', 'success');
+  // Botón "+" al lado de "Grupos en borrador": crea un grupo vacío directamente en Supabase
+  const handleCrearGrupoVacio = async () => {
+    if (!fkEvaluacion) {
+      showToast('Selecciona primero un estudio en Datos Empresariales.', 'error');
+      return;
+    }
+    try {
+      const creado = await dbService.crearGrupoVacio(fkEvaluacion, 'Nuevo grupo');
+      const nuevoGrupo = {
+        ...creado,
+        imagenes_detalle: [],
+        imagenes_urls: []
+      };
+      setEquipos((prev) => [...prev, nuevoGrupo]);
+      showToast('Grupo vacío creado en la base de datos. Arrastra imágenes para asignarlo.', 'success');
+    } catch (error) {
+      showToast(error.message, 'error');
+    }
   };
 
   // Tachita (✕) sobre una imagen agrupada: la saca del grupo y su huella en Drive vuelve a colorearse
@@ -394,6 +401,14 @@ export default function MisEquipos() {
         if (eq.id === targetGroupId) {
           const clasificadas = clasificarImagenesDeGrupo(imagenesDestino);
           const refInferido = eq.nombre_ref || extraerNombreRefDeArchivo(clasificadas[0]?.nombre || '');
+          const imgRecienMovida = clasificadas.find((i) => i.id === image.id);
+          const idDbMovida = imgRecienMovida?.db_id || (typeof image.id === 'number' ? image.id : null);
+          if (idDbMovida && typeof targetGroupId === 'number') {
+            dbService.moverImagenAGrupo(idDbMovida, targetGroupId, {
+              placa: imgRecienMovida?.placa,
+              es_alternativa: imgRecienMovida?.es_alternativa
+            }).catch((err) => console.error('Error al actualizar grupo de imagen en BD:', err));
+          }
           return {
             ...eq,
             nombre_ref: refInferido,
@@ -403,7 +418,17 @@ export default function MisEquipos() {
         }
         if (sourceGroupId && eq.id === sourceGroupId) {
           const restantes = (eq.imagenes_detalle || []).filter((img) => img.id !== image.id);
-          if (imagenDesplazada) restantes.push(imagenDesplazada);
+          if (imagenDesplazada) {
+            restantes.push(imagenDesplazada);
+            const idDbDesplazada =
+              imagenDesplazada.db_id || (typeof imagenDesplazada.id === 'number' ? imagenDesplazada.id : null);
+            if (idDbDesplazada && typeof sourceGroupId === 'number') {
+              dbService.moverImagenAGrupo(idDbDesplazada, sourceGroupId, {
+                placa: imagenDesplazada.placa,
+                es_alternativa: imagenDesplazada.es_alternativa
+              }).catch((err) => console.error('Error al reasignar imagen desplazada en BD:', err));
+            }
+          }
           const clasificadasRestantes = clasificarImagenesDeGrupo(restantes);
           return {
             ...eq,
@@ -509,64 +534,31 @@ export default function MisEquipos() {
     const detalle = clasificarImagenesDeGrupo(
       equipoActual.imagenes_detalle || extraerImagenesDetalle(equipoActual)
     );
-    const urls = detalle.map((d) => d.url).filter(Boolean);
 
-    if (urls.length === 0) {
+    if (detalle.length === 0) {
       throw new Error('Arrastra al menos 1 imagen al grupo antes de analizar.');
     }
 
-    // Caso A: Grupo local de Drive (o creado con "+"):
-    // Recién ahora optimiza las imágenes (≤ 500 KB), las sube a Supabase Storage,
-    // envía SOLO 1 imagen a n8n (la placa si existe, o la principal) + nombre_ref y guarda en Completados.
-    if (equipoActual.esLocal) {
-      const creado = await procesarGrupoLocalConIA({
-        grupo: { ...equipoActual, imagenes_detalle: detalle },
-        userId,
-        fkEvaluacion
-      });
+    // 1. Si las fotos son de Drive (`origen === 'drive'`), las descarga por `/api/images/:id`,
+    //    las optimiza (≤ 500 KB), las sube a Supabase Storage y actualiza `equipos_imagenes.url_publica`.
+    const imagenesEnStorage = await asegurarImagenesEnSupabaseStorage(detalle, userId);
 
-      const listaActualizada = await dbService.obtenerPorEvaluacion(fkEvaluacion);
-      const registroRemoto = listaActualizada.find((r) => r.id === creado.id);
-      const detalleConIdsDrive = clasificarImagenesDeGrupo(
-        (creado.imagenesSubidas || detalle).map((img, idx) => ({
-          ...img,
-          id: detalle[idx]?.id || img.file_id || img.id,
-          url: img.url_publica || img.url,
-          nombre: img.nombre_archivo || img.nombre
-        }))
-      );
-
-      const fusionadoLocal = {
-        ...(registroRemoto || equipoActual),
-        id: creado.id,
-        esLocal: false,
-        status: EQUIPO_STATUS.COMPLETADO,
-        imagenes_detalle: detalleConIdsDrive,
-        imagenes_urls: detalleConIdsDrive.map((d) => d.url)
-      };
-
-      setEquipos((prev) =>
-        prev.map((eq) => (eq.id === equipoActual.id ? fusionadoLocal : eq))
-      );
-      return fusionadoLocal;
-    }
-
-    // Caso B: Equipo borrador ya existente en Supabase:
-    // Regla de ahorro de tokens: elegir SOLO la foto con `placa: true` (o la principal si no hay placa) + nombre_ref
-    const imagenElegida = elegirImagenUnicaParaIA(detalle) || detalle[0];
+    // 2. Regla de ahorro de tokens: elegir SOLO la foto con `placa: true` (o la principal si no hay placa) + nombre_ref
+    const imagenElegida = elegirImagenUnicaParaIA(imagenesEnStorage) || imagenesEnStorage[0];
     const nombreRef =
       (equipoActual.equipo || '').trim() ||
       (equipoActual.nombre_ref || '').trim() ||
-      extraerNombreRefDeArchivo(detalle[0]?.nombre || '');
+      extraerNombreRefDeArchivo(imagenesEnStorage[0]?.nombre || '');
 
     const resultadoIA = await analizarConIA({
-      imagenes: [imagenElegida.url],
+      imagenes: [imagenElegida.url_publica || imagenElegida.url],
       datos_usuario: {
         nombre: nombreRef,
         descripcion: (equipoActual.descripcion_manual || '').trim()
       }
     });
 
+    // 3. Actualizar nombre, descripción y `llenado: true` en `equipos`
     await dbService.guardarBorrador({
       ...equipoActual,
       equipo: resultadoIA.nombre,
@@ -579,15 +571,19 @@ export default function MisEquipos() {
       return copia;
     });
 
+    // 4. Guardar riesgos y matriz en `analisis_equipos` y marcar `analisado: true` en `equipos`
     const completadoEnDb = await dbService.marcarCompletado(equipoActual.id, {
       riesgos: resultadoIA.riesgos || {},
       matriz: resultadoIA.matriz || []
     });
 
+    const urlsActualizadas = imagenesEnStorage.map((d) => d.url_publica || d.url);
     const fusionado = {
       ...completadoEnDb,
-      imagenes_detalle: detalle,
-      imagenes_urls: urls
+      llenado: true,
+      analisado: true,
+      imagenes_detalle: imagenesEnStorage,
+      imagenes_urls: urlsActualizadas
     };
 
     setEquipos(prev => prev.map(eq => (eq.id === fusionado.id ? fusionado : eq)));
@@ -787,7 +783,16 @@ export default function MisEquipos() {
       a.remove();
       window.URL.revokeObjectURL(url);
 
-      showToast('Documento Word generado correctamente', 'success');
+      // Marcar `aprobado: true` en la tabla `equipos` para todos los equipos impresos en el Word
+      const idsImpresos = completados.map((eq) => eq.id).filter((id) => typeof id === 'number');
+      if (idsImpresos.length > 0) {
+        await dbService.marcarAprobados(idsImpresos);
+        setEquipos((prev) =>
+          prev.map((eq) => (idsImpresos.includes(eq.id) ? { ...eq, aprobado: true } : eq))
+        );
+      }
+
+      showToast('Documento Word generado y equipos marcados como aprobados', 'success');
     } catch (error) {
       showToast('Error al generar el archivo: ' + error.message, 'error');
     } finally {
@@ -1702,8 +1707,13 @@ export default function MisEquipos() {
                                       {item.equipo || 'Sin nombre'}
                                     </h3>
                                     <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-emerald-100/80 text-emerald-800">
-                                      Completado · {matriz.length} riesgo(s)
+                                      Analizado · {matriz.length} riesgo(s)
                                     </span>
+                                    {item.aprobado && (
+                                      <span className="text-[10px] px-2 py-0.5 rounded-full font-bold bg-blue-100 text-[#002060]">
+                                        ✓ Aprobado · Word
+                                      </span>
+                                    )}
                                   </div>
                                   {item.descripcion_manual && (
                                     <p className="text-xs text-slate-500 line-clamp-1 mt-1">

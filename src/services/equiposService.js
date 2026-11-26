@@ -2,22 +2,26 @@ import { supabase } from './supabaseClient';
 import { comprimirImagen } from '../utils/imageCompressor';
 
 /**
- * Registro y análisis de equipos (Supabase Storage + tablas `equipos`, `equipos_imagenes`, `analisis_equipos` + API Drive + webhook n8n).
+ * Servicios de conexión con Supabase Storage, API Drive en VPS (Docker + Redis) y Webhook n8n.
  *
- * Reglas de optimización y tokens:
- *  - Los grupos escaneados desde Google Drive se previsualizan y reacomodan en local (sin subir nada a Supabase todavía).
- *  - Recién al confirmar ("Analizar con IA"), las fotos del grupo se optimizan (≤ 500 KB) y se suben a Supabase Storage.
- *  - A n8n (OpenAI) se envía SIEMPRE 1 sola imagen por equipo:
- *      • Si el grupo tiene una foto con `placa: true`, se envía SOLO la foto de la placa + `nombre_ref` en `datos_usuario.nombre` (~3 tokens).
- *      • Si no tiene placa, se envía SOLO la primera foto principal (`placa: false, es_alternativa: false`) + `nombre_ref`.
+ * Flujo con la API del VPS (`VITE_DRIVE_API_URL` + Bearer `VITE_DRIVE_API_TOKEN`):
+ *  1) `escanearCarpetaDrive`: llama a `POST /api/evaluacion/:id/escanear` con el Bearer Token.
+ *     La API escanea Drive, agrupa las imágenes y registra los grupos e imágenes directamente en Supabase.
+ *  2) `obtenerUrlVisualizacionDrive`: pide la imagen a `GET /api/images/:id` con el Bearer Token
+ *     y genera un ObjectURL en memoria para mostrarla en `<img>` sin guardar nada en localStorage.
+ *  3) Al analizar con IA: optimiza (≤ 500 KB) y sube las fotos del grupo a Supabase Storage,
+ *     y envía a n8n SIEMPRE 1 sola imagen (`placa: true` si existe, o la principal) + `nombre_ref`.
  */
 
 const BUCKET = 'equipos-fotos';
 const WEBHOOK_ANALISIS_PRE = import.meta.env.VITE_N8N_WEBHOOK_ANALISIS_PRE;
-const DRIVE_API_URL = (import.meta.env.VITE_DRIVE_API_URL || 'http://localhost:3000').replace(/\/+$/, '');
+const DRIVE_API_URL = (import.meta.env.VITE_DRIVE_API_URL || 'http://72.60.171.96:3009').replace(/\/+$/, '');
+const DRIVE_API_TOKEN = (
+  import.meta.env.VITE_DRIVE_API_TOKEN ||
+  'd5b518fb45311d607f88c28506f6a0e60a3d8c5bce63e02327e2499b9557c2dd'
+).trim();
 const TIMEOUT_IA_MS = 120_000;
 const META_STORAGE_KEY = 'asci_equipos_meta_v1';
-const DRIVE_CACHE_KEY = 'asci_drive_lote_v1';
 
 export const FASES = {
   SUBIENDO: 'subiendo',
@@ -26,12 +30,18 @@ export const FASES = {
   ESCANEANDO_DRIVE: 'escaneando_drive'
 };
 
+// Caché en memoria RAM (no localStorage) de blobs descargados desde `GET /api/images/:id`
+const cacheBlobsDrive = new Map();
+
+const headersApiDrive = (extra = {}) => ({
+  ...(DRIVE_API_TOKEN ? { Authorization: `Bearer ${DRIVE_API_TOKEN}` } : {}),
+  ...extra
+});
+
 /* ------------------------------------------------------------------ */
 /* Utilidades                                                          */
 /* ------------------------------------------------------------------ */
 
-// Proyecto/estudio activo que guarda Datos Empresariales al presionar "Continuar / Entrar".
-// Si se proporciona `expectedUserId` y el proyecto guardado pertenece a otra cuenta, se descarta.
 export const obtenerProyectoActivo = (expectedUserId = null) => {
   try {
     const proyecto = JSON.parse(localStorage.getItem('proyecto_activo') || 'null');
@@ -46,7 +56,6 @@ export const obtenerProyectoActivo = (expectedUserId = null) => {
   }
 };
 
-// Persistencia ligera de metadatos opcionales de referencia (Identificación y Área) por equipo
 const leerMapaMeta = () => {
   try {
     return JSON.parse(localStorage.getItem(META_STORAGE_KEY) || '{}') || {};
@@ -75,7 +84,7 @@ export const guardarMetaOpcional = (equipoId, { identificacion = '', departament
     };
     localStorage.setItem(META_STORAGE_KEY, JSON.stringify(mapa));
   } catch {
-    // Ignorar errores de almacenamiento local
+    // Ignorar
   }
 };
 
@@ -86,202 +95,8 @@ export const eliminarMetaOpcional = (equipoId) => {
     delete mapa[equipoId];
     localStorage.setItem(META_STORAGE_KEY, JSON.stringify(mapa));
   } catch {
-    // Ignorar errores de almacenamiento local
+    // Ignorar
   }
-};
-
-/* ------------------------------------------------------------------ */
-/* Caché local del lote de Drive (para revisar/reacomodar antes de BD) */
-/* ------------------------------------------------------------------ */
-
-const claveScopeDrive = (userId, fkEvaluacion) => `${userId || 'anon'}_${fkEvaluacion || 'none'}`;
-
-const leerMapaDrive = () => {
-  try {
-    return JSON.parse(localStorage.getItem(DRIVE_CACHE_KEY) || '{}') || {};
-  } catch {
-    return {};
-  }
-};
-
-export const obtenerLoteDriveLocal = (userId, fkEvaluacion) => {
-  if (!userId || !fkEvaluacion) return null;
-  const mapa = leerMapaDrive();
-  return mapa[claveScopeDrive(userId, fkEvaluacion)] || null;
-};
-
-export const guardarLoteDriveLocal = (userId, fkEvaluacion, { drivePool = [], borradoresLocales = [], folderId = null } = {}) => {
-  if (!userId || !fkEvaluacion) return;
-  try {
-    const mapa = leerMapaDrive();
-    const key = claveScopeDrive(userId, fkEvaluacion);
-    mapa[key] = {
-      folderId: folderId ?? mapa[key]?.folderId ?? null,
-      drivePool,
-      borradoresLocales,
-      updatedAt: Date.now()
-    };
-    localStorage.setItem(DRIVE_CACHE_KEY, JSON.stringify(mapa));
-  } catch {
-    // Ignorar errores de cuota en localStorage
-  }
-};
-
-// Recalcula `placa` y `es_alternativa` dentro de las imágenes de un grupo según lo que determinó la API / nombre
-export const clasificarImagenesDeGrupo = (imagenes = []) => {
-  let contadorNoPlaca = 0;
-  return imagenes.map((img) => {
-    const nombreStr = String(img?.nombre || img?.nombre_archivo || img?.name || '');
-    const esPlaca = Boolean(img?.placa) || /_placa/i.test(nombreStr);
-    if (!esPlaca) contadorNoPlaca++;
-    const esAlternativa = !esPlaca && contadorNoPlaca > 1;
-    return {
-      ...img,
-      placa: esPlaca,
-      es_alternativa: esAlternativa
-    };
-  });
-};
-
-// Elige SIEMPRE 1 sola imagen para enviar a n8n (prioridad absoluta a `placa: true` para ahorrar tokens)
-export const elegirImagenUnicaParaIA = (imagenes = []) => {
-  if (! Array.isArray(imagenes) || imagenes.length === 0) return null;
-  const clasificadas = clasificarImagenesDeGrupo(imagenes);
-  const imgPlaca = clasificadas.find((img) => img.placa === true);
-  return imgPlaca || clasificadas[0];
-};
-
-// Extrae un nombre_ref limpio a partir del nombre de archivo si no venía de un grupo de Drive
-export const extraerNombreRefDeArchivo = (nombreArchivo = '') =>
-  String(nombreArchivo)
-    .trim()
-    .toLowerCase()
-    .replace(/(\d+(_placa)?)?\.(jpg|jpeg|png|gif|webp|svg)$/i, '')
-    .replace(/_placa/gi, '')
-    .replace(/\.(jpg|jpeg|png|gif|webp|svg)$/i, '')
-    .replace(/[\s_-]+/g, ' ')
-    .trim();
-
-/**
- * Llama a la API local (`POST /api/escanear`) para leer la carpeta de Google Drive
- * y separar las imágenes en grupos preliminares sin subir nada a Supabase todavía.
- */
-export const escanearCarpetaDrive = async ({ url, fkEvaluacion, userId }) => {
-  if (!fkEvaluacion) throw new Error('Selecciona primero un estudio en Datos Empresariales.');
-  if (!userId) throw new Error('Tu sesión no es válida. Vuelve a iniciar sesión.');
-
-  let respuesta;
-  let baseUrlActiva = DRIVE_API_URL;
-  const candidatosUrl = Array.from(
-    new Set([
-      DRIVE_API_URL,
-      DRIVE_API_URL.replace('localhost', '127.0.0.1'),
-      'http://127.0.0.1:3000',
-      'http://localhost:3000'
-    ])
-  );
-
-  let ultimoErrorRed = null;
-  for (const base of candidatosUrl) {
-    try {
-      respuesta = await fetch(`${base}/api/escanear`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: String(url || '').trim(), id_evaluacion: fkEvaluacion })
-      });
-      baseUrlActiva = base;
-      ultimoErrorRed = null;
-      break;
-    } catch (error) {
-      ultimoErrorRed = error;
-    }
-  }
-
-  if (ultimoErrorRed || !respuesta) {
-    throw new Error(
-      `No se pudo conectar con la API de Drive en ${DRIVE_API_URL}. Reinicia el servidor con "npm start" en api-nom004.`,
-      { cause: ultimoErrorRed }
-    );
-  }
-
-  let data;
-  try {
-    data = await respuesta.json();
-  } catch (error) {
-    throw new Error('La API de Drive devolvió una respuesta inválida.', { cause: error });
-  }
-
-  if (!respuesta.ok || !data?.status) {
-    throw new Error(data?.mensaje || data?.detalle || `Error al escanear Drive (${respuesta.status}).`);
-  }
-
-  const imagenesPlanas = (data.imagenes || []).map((img) => ({
-    id: img.id || img.file_id,
-    file_id: img.file_id || img.id,
-    nombre: img.nombre_archivo,
-    url: img.url_stream || `${baseUrlActiva}/api/drive/imagen/${img.id || img.file_id}`,
-    direccion: img.direccion,
-    mimeType: img.mimeType || 'image/jpeg',
-    grupo: img.grupo || '',
-    placa: Boolean(img.placa),
-    es_alternativa: Boolean(img.es_alternativa),
-    origen: 'drive'
-  }));
-
-  const borradoresLocales = (data.grupos || []).map((g, idx) => {
-    const todasDelGrupo = (g.imagenes || []).map((img) => ({
-      id: img.id || img.file_id,
-      file_id: img.file_id || img.id,
-      nombre: img.nombre_archivo,
-      url: img.url_stream || `${baseUrlActiva}/api/drive/imagen/${img.id || img.file_id}`,
-      direccion: img.direccion,
-      mimeType: img.mimeType || 'image/jpeg',
-      grupo: g.nombre_ref || '',
-      placa: Boolean(img.placa),
-      es_alternativa: Boolean(img.es_alternativa),
-      origen: 'drive'
-    }));
-
-    // Seleccionar máximo 2 imágenes iniciales para las 2 ranuras del grupo (priorizando 1 vista general + 1 placa si existen)
-    const primeraPlaca = todasDelGrupo.find((i) => i.placa);
-    const noPlacas = todasDelGrupo.filter((i) => !i.placa);
-    const seleccionadas =
-      primeraPlaca && noPlacas.length > 0
-        ? clasificarImagenesDeGrupo([noPlacas[0], primeraPlaca])
-        : clasificarImagenesDeGrupo(todasDelGrupo.slice(0, 2));
-
-    return {
-      id: `drive-grupo-${data.folder_id || 'lote'}-${idx}-${g.nombre_ref}`,
-      esLocal: true,
-      origenDrive: true,
-      fk_evaluacion: fkEvaluacion,
-      nombre_ref: g.nombre_ref || '',
-      equipo: '',
-      descripcion_manual: '',
-      identificacion: '',
-      departamento: '',
-      imagenes: seleccionadas,
-      imagenes_detalle: seleccionadas,
-      imagenes_urls: seleccionadas.map((i) => i.url),
-      status: 'borrador',
-      riesgos: null,
-      matriz: null
-    };
-  });
-
-  guardarLoteDriveLocal(userId, fkEvaluacion, {
-    folderId: data.folder_id || null,
-    drivePool: imagenesPlanas,
-    borradoresLocales
-  });
-
-  return {
-    folderId: data.folder_id,
-    totalGrupos: borradoresLocales.length,
-    totalImagenes: imagenesPlanas.length,
-    drivePool: imagenesPlanas,
-    borradoresLocales
-  };
 };
 
 export const mensajeError = (error) => {
@@ -297,16 +112,192 @@ export const mensajeError = (error) => {
 
 const aTexto = (valor) => (typeof valor === 'string' ? valor.trim() : '');
 
+// Recalcula `placa` y `es_alternativa` dentro de las imágenes de un grupo
+export const clasificarImagenesDeGrupo = (imagenes = []) => {
+  let contadorNoPlaca = 0;
+  return imagenes.map((img) => {
+    const nombreStr = String(img?.nombre || img?.nombre_archivo || img?.name || '');
+    const esPlaca = Boolean(img?.placa) || /_placa/i.test(nombreStr);
+    if (!esPlaca) contadorNoPlaca++;
+    const esAlternativa = !esPlaca && contadorNoPlaca > 1;
+    return {
+      ...img,
+      placa: esPlaca,
+      es_alternativa: esAlternativa
+    };
+  });
+};
+
+// Regla de ahorro de tokens: elige SIEMPRE 1 sola imagen para enviar a n8n (prioridad a `placa: true`)
+export const elegirImagenUnicaParaIA = (imagenes = []) => {
+  if (!Array.isArray(imagenes) || imagenes.length === 0) return null;
+  const clasificadas = clasificarImagenesDeGrupo(imagenes);
+  const imgPlaca = clasificadas.find((img) => img.placa === true);
+  return imgPlaca || clasificadas[0];
+};
+
+export const extraerNombreRefDeArchivo = (nombreArchivo = '') =>
+  String(nombreArchivo)
+    .trim()
+    .toLowerCase()
+    .replace(/(\d+(_placa)?)?\.(jpg|jpeg|png|gif|webp|svg)$/i, '')
+    .replace(/_placa/gi, '')
+    .replace(/\.(jpg|jpeg|png|gif|webp|svg)$/i, '')
+    .replace(/[\s_-]+/g, ' ')
+    .trim();
+
+// Determina si una URL ya es una URL pública de Supabase Storage (accesible directamente por n8n y <img>)
+export const esUrlPublicaSupabase = (url = '') =>
+  typeof url === 'string' && url.includes('.supabase.co/storage/');
+
+/* ------------------------------------------------------------------ */
+/* API Drive en VPS (`POST /api/evaluacion/:id/escanear` y `/api/images/:id`) */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Envía el enlace de la carpeta de Google Drive al endpoint del VPS:
+ * `POST /api/evaluacion/:id/escanear` con `Authorization: Bearer ...`.
+ * La API registra los grupos e imágenes directamente en Supabase.
+ */
+export const escanearCarpetaDrive = async ({ url, fkEvaluacion }) => {
+  if (!fkEvaluacion) throw new Error('Selecciona primero un estudio en Datos Empresariales.');
+
+  let respuesta;
+  try {
+    respuesta = await fetch(`${DRIVE_API_URL}/api/evaluacion/${fkEvaluacion}/escanear`, {
+      method: 'POST',
+      headers: headersApiDrive({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ url: String(url || '').trim() })
+    });
+  } catch (error) {
+    throw new Error(
+      `No se pudo conectar con la API en ${DRIVE_API_URL}. Verifica tu conexión o que el contenedor Docker esté activo.`,
+      { cause: error }
+    );
+  }
+
+  if (respuesta.status === 401 || respuesta.status === 403) {
+    const texto = await respuesta.text().catch(() => '');
+    throw new Error(
+      texto.includes('NO EXISTE')
+        ? `El estudio #${fkEvaluacion} no existe en la base de datos de la API. Entra de nuevo al estudio desde Datos Empresariales.`
+        : 'Token de autorización rechazado por la API de Drive (verifica VITE_DRIVE_API_TOKEN).'
+    );
+  }
+
+  let data;
+  try {
+    data = await respuesta.json();
+  } catch (error) {
+    throw new Error('La API de Drive devolvió una respuesta no válida.', { cause: error });
+  }
+
+  if (!respuesta.ok || !data?.status) {
+    throw new Error(data?.mensaje || data?.error || `Error al escanear Drive (${respuesta.status}).`);
+  }
+
+  const totalGrupos = data?.escaneo?.nescaneos ?? data?.total_grupos ?? 0;
+  const nuevosRegistrados = data?.escaneo?.nescaneosregistrados ?? totalGrupos;
+
+  return {
+    totalGrupos,
+    nuevosRegistrados,
+    mensaje: data?.mensaje || 'Revisión exitosa'
+  };
+};
+
+/**
+ * Descarga una imagen de Drive a través del endpoint de la API (`GET /api/images/:id`)
+ * enviando el Bearer Token, y devuelve `{ blob, objectUrl }` para mostrarla en el frontend.
+ */
+export const obtenerImagenDesdeApiDrive = async (imagenDbId, fileId = null) => {
+  if (!imagenDbId) return null;
+  const cacheKey = String(imagenDbId);
+  if (cacheBlobsDrive.has(cacheKey)) {
+    return cacheBlobsDrive.get(cacheKey);
+  }
+
+  const res = await fetch(`${DRIVE_API_URL}/api/images/${imagenDbId}`, {
+    headers: headersApiDrive()
+  });
+
+  if (!res.ok) {
+    throw new Error(`No se pudo obtener la imagen #${imagenDbId} desde la API (${res.status}).`);
+  }
+
+  const blob = await res.blob();
+  const objectUrl = URL.createObjectURL(blob);
+  const entry = { blob, objectUrl, fileId };
+  cacheBlobsDrive.set(cacheKey, entry);
+  return entry;
+};
+
+/**
+ * Garantiza que todas las imágenes de un grupo de Drive estén optimizadas (≤ 500 KB)
+ * y subidas a Supabase Storage antes de mandar la elegida a n8n y al generador de Word.
+ */
+export const asegurarImagenesEnSupabaseStorage = async (imagenesDetalle = [], userId) => {
+  if (!userId) throw new Error('Tu sesión no es válida. Vuelve a iniciar sesión.');
+
+  const clasificadas = clasificarImagenesDeGrupo(imagenesDetalle);
+  const resultado = [];
+
+  for (const img of clasificadas) {
+    const urlActual = img.url_publica || img.url || '';
+
+    // Si ya está en Supabase Storage, conservarla tal cual
+    if (esUrlPublicaSupabase(urlActual)) {
+      resultado.push({
+        ...img,
+        url: urlActual,
+        url_publica: urlActual
+      });
+      continue;
+    }
+
+    // Descargar los bytes desde `GET /api/images/:id` con el Bearer Token
+    const idEnTabla = img.db_id || img.id;
+    const descargada = await obtenerImagenDesdeApiDrive(idEnTabla, img.file_id);
+    if (!descargada?.blob) {
+      throw new Error(`No se pudo descargar la imagen "${img.nombre || idEnTabla}" desde la API de Drive.`);
+    }
+
+    const archivoCrudo = new File(
+      [descargada.blob],
+      img.nombre || img.nombre_archivo || `drive_${idEnTabla}.jpg`,
+      { type: descargada.blob.type || 'image/jpeg' }
+    );
+    const comprimido = await comprimirImagen(archivoCrudo);
+    const [subida] = await subirImagenes([comprimido], userId);
+
+    // Actualizar la fila existente en `equipos_imagenes` con la nueva `url_publica` de Supabase Storage
+    if (idEnTabla && typeof idEnTabla === 'number') {
+      await supabase
+        .from('equipos_imagenes')
+        .update({
+          url_publica: subida.url_publica,
+          placa: Boolean(img.placa),
+          es_alternativa: Boolean(img.es_alternativa)
+        })
+        .eq('id', idEnTabla);
+    }
+
+    resultado.push({
+      ...img,
+      url: subida.url_publica,
+      url_publica: subida.url_publica
+    });
+  }
+
+  return resultado;
+};
+
 /* ------------------------------------------------------------------ */
 /* Supabase Storage                                                    */
 /* ------------------------------------------------------------------ */
 
-/**
- * Elimina archivos del bucket (best-effort: se usa en rollback y no debe ocultar el error original).
- * @param {string[]} rutas
- */
 export const eliminarArchivos = async (rutas) => {
-  const lista = (rutas ?? []).filter(Boolean);
+  const lista = (rutas ?? []).filter((r) => typeof r === 'string' && r.includes('/equipos/'));
   if (lista.length === 0) return;
   try {
     const { error } = await supabase.storage.from(BUCKET).remove(lista);
@@ -316,13 +307,6 @@ export const eliminarArchivos = async (rutas) => {
   }
 };
 
-/**
- * Sube las imágenes (ya comprimidas) a `equipos-fotos/{userId}/equipos/...` y devuelve sus URLs públicas.
- * Si alguna falla, borra las que sí se subieron en esta llamada.
- * @param {File[]} archivos
- * @param {string} userId
- * @returns {Promise<{ path: string, nombre_archivo: string, url_publica: string }[]>}
- */
 export const subirImagenes = async (archivos, userId) => {
   if (!userId) throw new Error('Tu sesión no es válida. Vuelve a iniciar sesión.');
 
@@ -351,14 +335,9 @@ export const subirImagenes = async (archivos, userId) => {
 };
 
 /* ------------------------------------------------------------------ */
-/* Webhook n8n · Análisis preliminar con IA                            */
+/* Webhook n8n · Análisis con IA                                       */
 /* ------------------------------------------------------------------ */
 
-/**
- * POST al webhook con SOLO URLs públicas + el texto opcional del usuario.
- * @param {{ imagenes: string[], datos_usuario: { nombre: string, descripcion: string } }} payload
- * @returns {Promise<{ nombre: string, descripcion: string }>}
- */
 export const analizarConIA = async ({ imagenes, datos_usuario }) => {
   if (!WEBHOOK_ANALISIS_PRE) {
     throw new Error('No está configurada la variable VITE_N8N_WEBHOOK_ANALISIS_PRE en el archivo .env.');
@@ -405,7 +384,6 @@ export const analizarConIA = async ({ imagenes, datos_usuario }) => {
     throw new Error('La respuesta de la IA no es un JSON válido.', { cause: error });
   }
 
-  // n8n puede devolver el objeto directo, un arreglo [{ ... }], o la estructura cruda del nodo OpenAI
   let resultado = Array.isArray(datos) ? datos[0] : datos;
   const rawOpenAi = resultado?.output?.[0]?.content?.[0]?.text;
   if (rawOpenAi !== undefined) {
@@ -437,12 +415,6 @@ export const analizarConIA = async ({ imagenes, datos_usuario }) => {
 /* Base de datos · `equipos` + `equipos_imagenes` + `analisis_equipos` */
 /* ------------------------------------------------------------------ */
 
-/**
- * Inserta el equipo, sus imágenes y su registro en `analisis_equipos`
- * para que pase directamente a 'Completados'.
- * Si falla algún paso secundario, borra el equipo (ON DELETE CASCADE limpia hijos).
- * @returns {Promise<{ id: string }>}
- */
 const insertarEquipo = async ({
   fkEvaluacion,
   nombre,
@@ -466,7 +438,8 @@ const insertarEquipo = async ({
       folio: identificacion.trim() || null,
       area: departamento.trim() || null,
       llenado: true,
-      analisado: true
+      analisado: true,
+      aprobado: false
     })
     .select('id')
     .single();
@@ -505,21 +478,12 @@ const insertarEquipo = async ({
   return equipo;
 };
 
-/* ------------------------------------------------------------------ */
-/* Flujos de registro                                                  */
-/* ------------------------------------------------------------------ */
-
 const validarEntrada = ({ archivos, userId, fkEvaluacion }) => {
   if (!fkEvaluacion) throw new Error('No hay un estudio activo. Entra a un estudio desde Datos Empresariales.');
   if (!userId) throw new Error('Tu sesión no es válida. Vuelve a iniciar sesión.');
   if (!archivos || archivos.length < 1) throw new Error('Agrega al menos una fotografía del equipo.');
 };
 
-/**
- * Flujo A · "Analizar con IA" (1 por 1 desde Analisisdatos.jsx).
- * Sube las 1 o 2 imágenes a Supabase Storage → elige SOLO 1 imagen para enviar a n8n (la placa si existe, o la principal)
- * + el nombre/nombre_ref en `datos_usuario.nombre` → guarda directo en Completados.
- */
 export const registrarConIA = async ({
   archivos,
   userId,
@@ -535,7 +499,6 @@ export const registrarConIA = async ({
   onFase?.(FASES.SUBIENDO);
   const subidasRaw = await subirImagenes(archivos, userId);
 
-  // Clasificar placa y es_alternativa a partir del nombre original de cada archivo subido
   const imagenes = clasificarImagenesDeGrupo(
     subidasRaw.map((s, idx) => ({
       ...s,
@@ -579,102 +542,7 @@ export const registrarConIA = async ({
       matriz: resultadoIA.matriz
     };
   } catch (error) {
-    await eliminarArchivos(imagenes.map((img) => img.path)); // rollback de archivos huérfanos
+    await eliminarArchivos(imagenes.map((img) => img.path));
     throw error.code ? new Error(mensajeError(error), { cause: error }) : error;
   }
 };
-
-/**
- * Flujo B · Procesar un grupo validado en "Mis Equipos" (proveniente de Drive o creado con "+").
- * 1) Descarga sus fotos desde la API local (`url_stream`), las optimiza (≤ 500 KB) y las sube a Supabase Storage.
- * 2) Envía SOLO 1 imagen a n8n (`placa: true` si existe, o la principal) + `nombre_ref` en `datos_usuario.nombre`.
- * 3) Guarda el equipo, todas sus imágenes (`placa`, `es_alternativa`, `origen: 'drive'`) y su análisis en Supabase.
- */
-export const procesarGrupoLocalConIA = async ({ grupo, userId, fkEvaluacion }) => {
-  if (!fkEvaluacion) throw new Error('No hay un estudio activo seleccionado.');
-  if (!userId) throw new Error('Tu sesión no es válida. Vuelve a iniciar sesión.');
-
-  const detalleOriginal = clasificarImagenesDeGrupo(grupo.imagenes_detalle || []);
-  if (detalleOriginal.length === 0) {
-    throw new Error('Arrastra al menos 1 imagen al grupo antes de analizar.');
-  }
-
-  // 1. Descargar desde el stream de la API local, comprimir (≤ 500 KB) y subir a Supabase Storage
-  const archivosComprimidos = [];
-  for (const img of detalleOriginal) {
-    let res;
-    try {
-      res = await fetch(img.url);
-    } catch (error) {
-      throw new Error(
-        `No se pudo descargar "${img.nombre}" desde la API de Drive. Verifica que api-nom004 esté corriendo.`,
-        { cause: error }
-      );
-    }
-    if (!res.ok) {
-      throw new Error(`No se pudo obtener la imagen "${img.nombre}" (${res.status}).`);
-    }
-    const blob = await res.blob();
-    const archivoCrudo = new File([blob], img.nombre || 'imagen_drive.jpg', {
-      type: blob.type || img.mimeType || 'image/jpeg'
-    });
-    const optimizado = await comprimirImagen(archivoCrudo);
-    archivosComprimidos.push(optimizado);
-  }
-
-  const subidas = await subirImagenes(archivosComprimidos, userId);
-
-  const imagenesParaGuardar = detalleOriginal.map((img, idx) => ({
-    ...img,
-    path: subidas[idx].path,
-    nombre_archivo: img.nombre || subidas[idx].nombre_archivo,
-    url_publica: subidas[idx].url_publica,
-    file_id: img.file_id || subidas[idx].path,
-    placa: Boolean(img.placa),
-    es_alternativa: Boolean(img.es_alternativa),
-    origen: img.origen === 'drive' ? 'drive' : 'supabase'
-  }));
-
-  // 2. Regla de ahorro de tokens: mandar SOLO la foto con `placa: true` (o la primera si no hay placa) + `nombre_ref`
-  const imagenElegidaIA = elegirImagenUnicaParaIA(imagenesParaGuardar) || imagenesParaGuardar[0];
-  const nombreRefGrupo =
-    aTexto(grupo.nombre_ref) ||
-    extraerNombreRefDeArchivo(detalleOriginal[0]?.nombre || '');
-  const nombreParaIA = aTexto(grupo.equipo) || nombreRefGrupo;
-
-  try {
-    const resultadoIA = await analizarConIA({
-      imagenes: [imagenElegidaIA.url_publica],
-      datos_usuario: {
-        nombre: nombreParaIA,
-        descripcion: aTexto(grupo.descripcion_manual)
-      }
-    });
-
-    const equipoCreado = await insertarEquipo({
-      fkEvaluacion,
-      nombre: resultadoIA.nombre,
-      nombreRef: nombreRefGrupo || imagenesParaGuardar[0].nombre_archivo,
-      descripcion: resultadoIA.descripcion,
-      imagenes: imagenesParaGuardar,
-      riesgos: resultadoIA.riesgos,
-      matriz: resultadoIA.matriz,
-      identificacion: grupo.identificacion || '',
-      departamento: grupo.departamento || ''
-    });
-
-    guardarMetaOpcional(equipoCreado.id, {
-      identificacion: grupo.identificacion || '',
-      departamento: grupo.departamento || ''
-    });
-
-    return {
-      id: equipoCreado.id,
-      imagenesSubidas: imagenesParaGuardar
-    };
-  } catch (error) {
-    await eliminarArchivos(subidas.map((s) => s.path));
-    throw error.code ? new Error(mensajeError(error), { cause: error }) : error;
-  }
-};
-
