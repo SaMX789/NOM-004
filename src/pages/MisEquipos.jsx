@@ -59,16 +59,16 @@ const IMAGENES_DRIVE_DEMO = [
 ];
 
 // Extrae las imágenes detalladas ({ id, db_id, url, url_publica, nombre, placa, es_alternativa, file_id, origen }) de un equipo
-const extraerImagenesDetalle = (eq) => {
-  console.log(eq,"ddd");
+const extraerImagenesDetalle = (eq, limite = 2) => {
+  const recortar = (arr) => (Number.isFinite(limite) ? arr.slice(0, limite) : arr);
+
   if (Array.isArray(eq.imagenes_detalle) && eq.imagenes_detalle.length > 0) {
-    return clasificarImagenesDeGrupo(eq.imagenes_detalle.slice(0, 2));
+    return clasificarImagenesDeGrupo(recortar(eq.imagenes_detalle));
   }
   if (Array.isArray(eq.imagenes) && eq.imagenes.length > 0) {
     return clasificarImagenesDeGrupo(
-      eq.imagenes.slice(0, 2).map((img, idx) => ({
+      recortar(eq.imagenes).map((img, idx) => ({
         id: img.id || img.file_id || `${eq.id}-img-${idx}`,
-        
         db_id: typeof img.id === 'number' ? img.id : null,
         file_id: img.file_id || null,
         url: img.url_publica || img.url || '',
@@ -76,13 +76,13 @@ const extraerImagenesDetalle = (eq) => {
         nombre: img.nombre_archivo || img.nombre || `Imagen_${idx + 1}.jpg`,
         placa: Boolean(img.placa),
         es_alternativa: Boolean(img.es_alternativa),
-        origen: img.origen 
+        origen: img.origen || 'supabase'
       }))
     );
   }
   const urls = Array.isArray(eq.imagenes_urls) ? eq.imagenes_urls : [];
   return clasificarImagenesDeGrupo(
-    urls.slice(0, 2).map((url, idx) => {
+    recortar(urls).map((url, idx) => {
       const segmento = typeof url === 'string' ? url.split('/').pop() : '';
       return {
         id: `${eq.id}-img-${idx}`,
@@ -187,10 +187,9 @@ export default function MisEquipos() {
     dbService.obtenerPorEvaluacion(fkEvaluacion)
       .then(async (lista) => {
         if (cancelado) return;
-        console.log(lista);
         const normalizados = lista.map((eq) => {
-          const detalle = extraerImagenesDetalle(eq);
-          
+          const detalle = extraerImagenesDetalle(eq, 2);
+
           return {
             ...eq,
             imagenes_detalle: detalle,
@@ -199,9 +198,9 @@ export default function MisEquipos() {
         });
 
         setEquipos(normalizados);
-        console.log(normalizados, "NOR");
 
-        const imagenesDeEquipos = normalizados.flatMap((eq) => eq.imagenes_detalle || []);
+        // Incluir TODAS las imágenes de cada equipo en la bandeja izquierda (sin recortar a 2)
+        const imagenesDeEquipos = lista.flatMap((eq) => extraerImagenesDetalle(eq, Infinity));
         setDrivePool((prev) => {
           const base = imagenesDeEquipos.length > 0 ? imagenesDeEquipos : prev;
           const mapa = new Map();
