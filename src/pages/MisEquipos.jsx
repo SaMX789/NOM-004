@@ -60,6 +60,7 @@ const IMAGENES_DRIVE_DEMO = [
 
 // Extrae las imágenes detalladas ({ id, db_id, url, url_publica, nombre, placa, es_alternativa, file_id, origen }) de un equipo
 const extraerImagenesDetalle = (eq) => {
+  console.log(eq,"ddd");
   if (Array.isArray(eq.imagenes_detalle) && eq.imagenes_detalle.length > 0) {
     return clasificarImagenesDeGrupo(eq.imagenes_detalle.slice(0, 2));
   }
@@ -67,6 +68,7 @@ const extraerImagenesDetalle = (eq) => {
     return clasificarImagenesDeGrupo(
       eq.imagenes.slice(0, 2).map((img, idx) => ({
         id: img.id || img.file_id || `${eq.id}-img-${idx}`,
+        
         db_id: typeof img.id === 'number' ? img.id : null,
         file_id: img.file_id || null,
         url: img.url_publica || img.url || '',
@@ -74,7 +76,7 @@ const extraerImagenesDetalle = (eq) => {
         nombre: img.nombre_archivo || img.nombre || `Imagen_${idx + 1}.jpg`,
         placa: Boolean(img.placa),
         es_alternativa: Boolean(img.es_alternativa),
-        origen: img.origen || 'supabase'
+        origen: img.origen 
       }))
     );
   }
@@ -185,8 +187,10 @@ export default function MisEquipos() {
     dbService.obtenerPorEvaluacion(fkEvaluacion)
       .then(async (lista) => {
         if (cancelado) return;
+        console.log(lista);
         const normalizados = lista.map((eq) => {
           const detalle = extraerImagenesDetalle(eq);
+          
           return {
             ...eq,
             imagenes_detalle: detalle,
@@ -195,6 +199,7 @@ export default function MisEquipos() {
         });
 
         setEquipos(normalizados);
+        console.log(normalizados, "NOR");
 
         const imagenesDeEquipos = normalizados.flatMap((eq) => eq.imagenes_detalle || []);
         setDrivePool((prev) => {
@@ -1447,6 +1452,7 @@ export default function MisEquipos() {
                   ) : (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
                       {borradores.map((item, index) => {
+                        console.log(item, "ddededde")
                         const imagenesGrupo = Array.isArray(item.imagenes_detalle) ? item.imagenes_detalle : [];
                         const estadoCola = itemStatus[item.id];
                         const estaAnalizandoEste = estadoCola?.state === 'analyzing';
@@ -1521,6 +1527,7 @@ export default function MisEquipos() {
                               <div className="grid grid-cols-2 gap-3">
                                 {[0, 1].map((slotIdx) => {
                                   const imgObj = imagenesGrupo[slotIdx];
+                                  console.log(imgObj, "iji");
                                   const slotKey = `slot-${item.id}-${slotIdx}`;
 
                                   return imgObj ? (
@@ -1544,7 +1551,7 @@ export default function MisEquipos() {
                                       }`}
                                     >
                                       <img
-                                        src={imgObj.url}
+                                        src={imgObj.origen==='drive'? `http://72.60.171.96:3009/api/images/${imgObj.id}`: imgObj.url}
                                         alt={imgObj.nombre}
                                         className="w-full h-full object-cover transition-transform duration-300 group-hover/img:scale-105 pointer-events-none"
                                       />
@@ -1688,14 +1695,14 @@ export default function MisEquipos() {
                       {completados.map((item) => {
                         const primeraImg = (item.imagenes_detalle || [])[0] || null;
                         const matriz = Array.isArray(item.matriz) ? item.matriz : [];
-
+                       
                         return (
                           <article key={item.id} className={`${glassCard} p-5`}>
                             <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
                               <div className="lg:col-span-7 flex items-center gap-4 min-w-0">
                                 {primeraImg && (
                                   <img
-                                    src={primeraImg.url}
+                                    src={primeraImg.origen==='drive'?`http://72.60.171.96:3009/api/images/${primeraImg.id}`: primeraImg.url}
                                     alt={primeraImg.nombre}
                                     onClick={() => setPreviewImage(primeraImg)}
                                     className="w-16 h-16 rounded-2xl object-cover border border-white/80 shadow-sm shrink-0 cursor-zoom-in"

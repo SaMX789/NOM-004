@@ -15,10 +15,9 @@ import { comprimirImagen } from '../utils/imageCompressor';
 
 const BUCKET = 'equipos-fotos';
 const WEBHOOK_ANALISIS_PRE = import.meta.env.VITE_N8N_WEBHOOK_ANALISIS_PRE;
-const DRIVE_API_URL = (import.meta.env.VITE_DRIVE_API_URL || 'http://72.60.171.96:3009').replace(/\/+$/, '');
+const DRIVE_API_URL = (import.meta.env.VITE_DRIVE_API_URL).replace(/\/+$/, '');
 const DRIVE_API_TOKEN = (
-  import.meta.env.VITE_DRIVE_API_TOKEN ||
-  'd5b518fb45311d607f88c28506f6a0e60a3d8c5bce63e02327e2499b9557c2dd'
+  import.meta.env.VITE_DRIVE_API_TOKEN 
 ).trim();
 const TIMEOUT_IA_MS = 120_000;
 const META_STORAGE_KEY = 'asci_equipos_meta_v1';
