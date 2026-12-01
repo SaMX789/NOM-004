@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
-import bgImg from '../img/fondo.jpg'; // Importa tu imagen (cambia la extensión a .png o .jpeg si corresponde)
+
+const bgImg = '/fondo.jpg';
 
 export default function Landing() {
   const [isVisible, setIsVisible] = useState(false);

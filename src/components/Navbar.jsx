@@ -1,6 +1,5 @@
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import logoImg from '../img/logo.png';
 import { useAuth } from '../context/AuthContext';
 
 // "corto" se usa cuando el espacio es reducido (xl); "label" en pantallas muy anchas (2xl)
@@ -30,7 +29,7 @@ export default function Navbar() {
           {/* IZQUIERDA: Logo y título */}
           <Link to="/" className="flex items-center gap-3 shrink-0" onClick={closeMenu}>
             <img
-              src={logoImg}
+              src="/logo.png"
               alt="Logo ASCI"
               className="h-10 xl:h-12 w-auto object-contain shrink-0"
             />

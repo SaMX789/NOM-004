@@ -210,10 +210,15 @@ export const escanearCarpetaDrive = async ({ url, fkEvaluacion }) => {
  * enviando el Bearer Token, y devuelve `{ blob, objectUrl }` para mostrarla en el frontend.
  */
 export const obtenerImagenDesdeApiDrive = async (imagenDbId, fileId = null) => {
-  if (!imagenDbId) return null;
-  const cacheKey = String(imagenDbId);
-  if (cacheBlobsDrive.has(cacheKey)) {
-    return cacheBlobsDrive.get(cacheKey);
+  if (!imagenDbId && !fileId) return null;
+  const cacheKeyId = imagenDbId ? `id:${imagenDbId}` : null;
+  const cacheKeyFile = fileId ? `file:${fileId}` : null;
+
+  if (cacheKeyFile && cacheBlobsDrive.has(cacheKeyFile)) {
+    return cacheBlobsDrive.get(cacheKeyFile);
+  }
+  if (cacheKeyId && cacheBlobsDrive.has(cacheKeyId)) {
+    return cacheBlobsDrive.get(cacheKeyId);
   }
 
   const res = await fetch(`${DRIVE_API_URL}/api/images/${imagenDbId}`, {
@@ -227,7 +232,8 @@ export const obtenerImagenDesdeApiDrive = async (imagenDbId, fileId = null) => {
   const blob = await res.blob();
   const objectUrl = URL.createObjectURL(blob);
   const entry = { blob, objectUrl, fileId };
-  cacheBlobsDrive.set(cacheKey, entry);
+  if (cacheKeyId) cacheBlobsDrive.set(cacheKeyId, entry);
+  if (cacheKeyFile) cacheBlobsDrive.set(cacheKeyFile, entry);
   return entry;
 };
 

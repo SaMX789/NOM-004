@@ -9,6 +9,7 @@ import {
 } from '../services/equiposService';
 import { useAuth } from '../context/AuthContext';
 import NotificationToast, { useNotification } from '../components/NotificationToast';
+import { ALERTAS } from '../constants/alertas';
 
 const ENLACE_DRIVE_REGEX = /^https:\/\/(drive|docs)\.google\.com\/(drive\/(u\/\d+\/)?folders\/|folders\/|file\/d\/|open\?id=)[\w-]+/i;
 
@@ -96,7 +97,7 @@ export default function Analisisdatos() {
     });
 
     if (imagenesValidas.length < files.length) {
-      showToast('Solo se permiten formatos JPG, JPEG o PNG.', 'error');
+      showToast(ALERTAS.analisis.formatoImagenInvalido, 'error');
     }
     if (imagenesValidas.length === 0) return;
 
@@ -125,12 +126,14 @@ export default function Analisisdatos() {
 
       setUltimoRegistro(null);
       showToast(
-        item2 ? '2 imágenes optimizadas (≤ 500 KB)' : `${RANURAS[slotIndex].titulo} cargada (≤ 500 KB)`,
+        item2
+          ? ALERTAS.analisis.dosImagenesOptimizadas
+          : ALERTAS.analisis.imagenCargada(RANURAS[slotIndex].titulo),
         'success'
       );
     } catch (error) {
       console.error('Error al comprimir la imagen:', error);
-      showToast('Error al procesar la imagen seleccionada.', 'error');
+      showToast(ALERTAS.analisis.errorProcesarImagen, 'error');
     }
   };
 
@@ -150,7 +153,7 @@ export default function Analisisdatos() {
     setRanurasImagen([null, null]);
     setErrorRegistro(null);
     setUltimoRegistro(null);
-    showToast('Formulario listo para un nuevo equipo', 'success');
+    showToast(ALERTAS.analisis.formularioListo, 'success');
   };
 
   const hayFotos = imagenesActivas.length >= 1;
@@ -180,11 +183,11 @@ export default function Analisisdatos() {
       setNombre('');
       setDescripcion('');
       setUltimoRegistro({ nombre: resultado.nombre });
-      showToast(`"${resultado.nombre}" analizado y guardado en Completados.`, 'success');
+      showToast(ALERTAS.analisis.equipoAnalizado(resultado.nombre), 'success');
     } catch (error) {
       console.error('Error en el registro del equipo:', error);
-      setErrorRegistro(error.message || 'Ocurrió un error inesperado.');
-      showToast(error.message || 'Ocurrió un error inesperado.', 'error');
+      setErrorRegistro(error.message || ALERTAS.comunes.errorInesperado);
+      showToast(error.message || ALERTAS.comunes.errorInesperado, 'error');
     } finally {
       setFase(null);
     }
@@ -194,11 +197,11 @@ export default function Analisisdatos() {
     e.preventDefault();
     const limpio = driveLink.trim();
     if (!ENLACE_DRIVE_REGEX.test(limpio) && !/^[a-zA-Z0-9_-]{25,}$/.test(limpio)) {
-      showToast('El enlace no parece ser una carpeta válida de Google Drive.', 'error');
+      showToast(ALERTAS.analisis.enlaceDriveInvalido, 'error');
       return;
     }
     if (!proyecto?.evaluacion_id) {
-      showToast('Selecciona primero un estudio en Datos Empresariales.', 'error');
+      showToast(ALERTAS.comunes.sinEstudioActivo, 'error');
       return;
     }
 
@@ -211,20 +214,20 @@ export default function Analisisdatos() {
       });
 
       if (resultado.totalGrupos === 0) {
-        showToast('La carpeta de Drive no contiene imágenes nuevas o no tiene permisos de lectura.', 'warning');
+        showToast(ALERTAS.analisis.driveSinNovedades, 'warning');
         return;
       }
 
       showToast(
-        `¡Revisión exitosa! ${resultado.totalGrupos} grupo(s) detectados (${resultado.nuevosRegistrados} nuevos registrados en Supabase).`,
+        ALERTAS.analisis.driveEscaneado(resultado.totalGrupos, resultado.nuevosRegistrados),
         'success'
       );
       setDriveLink('');
       navigate('/mis-equipos');
     } catch (error) {
       console.error('Error al importar carpeta de Drive:', error);
-      setErrorRegistro(error.message || 'No se pudo escanear la carpeta de Drive.');
-      showToast(error.message || 'No se pudo escanear la carpeta de Drive.', 'error');
+      setErrorRegistro(error.message || ALERTAS.analisis.driveError);
+      showToast(error.message || ALERTAS.analisis.driveError, 'error');
     } finally {
       setFase(null);
     }

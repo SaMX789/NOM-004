@@ -1,189 +1,103 @@
 # CONTEXTO TÉCNICO — ASCI-NOM-004
 
-Documento de referencia técnica del estado actual del frontend React (`ASCI-NOM-004`), su integración con **Supabase** (Auth, PostgreSQL en 3FN y Storage) y los webhooks de **n8n**.
+Documento de referencia técnica del estado actual de **ASCI-NOM-004** (frontend React + Vite), su integración con **Supabase** (Auth, PostgreSQL y Storage), la **API de Google Drive en VPS** (Docker + Redis) y los webhooks de **n8n**.
 
 ---
 
-## 1. Flujo actual en React (`ASCI-NOM-004`)
+## 1. Arquitectura general y servicios
 
-1. **Compresión en el cliente (`src/utils/imageCompressor.js`):**
-   - Al seleccionar fotografías en `src/pages/Analisisdatos.jsx`, cada archivo pasa en el navegador por `browser-image-compression` antes de subirse:
-     - `maxSizeMB: 0.5` (máximo **500 KB** por imagen)
-     - `maxWidthOrHeight: 1280`
-     - `useWebWorker: true`
-     - `fileType: 'image/jpeg'`
-     - `initialQuality: 0.75`
-   - El resultado se empaqueta como un objeto `File` con extensión `.jpg` (`image/jpeg`).
-
-2. **Subida a Supabase Storage (`src/services/equiposService.js`):**
-   - **Bucket:** `equipos-fotos` (bucket público con políticas RLS que exigen que el primer segmento de la ruta sea el `auth.uid()` del usuario autenticado).
-   - **Ruta del archivo (`file_id` / `path`):**
-     ```text
-     {userId}/equipos/{Date.now()}_{uuid8}.jpg
-     ```
-     *(Nota: Los logotipos de clientes subidos desde `Formulario.jsx` usan el mismo bucket bajo `{userId}/logos/{timestamp}_{uuid8}.{ext}`).*
-   - **Obtención de URL pública:**
-     Tras ejecutar `supabase.storage.from('equipos-fotos').upload(path, archivo, { contentType: 'image/jpeg', upsert: false })`, React invoca:
-     ```js
-     const { data } = supabase.storage.from('equipos-fotos').getPublicUrl(path);
-     const url_publica = data.publicUrl;
-     ```
-   - **Rollback de archivos huérfanos:** Si falla la llamada posterior a n8n o alguno de los `INSERT` en PostgreSQL, React ejecuta `supabase.storage.from('equipos-fotos').remove(rutas)` para borrar del bucket los archivos recién subidos en esa operación.
+| Capa | Tecnología / Ubicación | Responsabilidad |
+| :--- | :--- | :--- |
+| **Autenticación y sesión** | `src/context/AuthContext.jsx` | Sesión OAuth con Google vía Supabase, expone `userId` y limpia `localStorage` automáticamente al cerrar sesión o cambiar de cuenta. |
+| **Base de datos y Storage** | `src/services/supabaseClient.js`, `src/services/dbService.js` | Lectura/escritura de clientes, estudios, equipos, imágenes y análisis NOM-004; almacenamiento de logotipos y fotos optimizadas en el bucket `equipos-fotos`. |
+| **API Drive (VPS)** | `src/services/equiposService.js` (`VITE_DRIVE_API_URL`, Bearer `VITE_DRIVE_API_TOKEN`) | Escaneo de carpetas de Google Drive (`POST /api/evaluacion/:id/escanear`) y descarga autenticada de miniaturas/archivos (`GET /api/images/:id`). |
+| **Webhooks n8n (IA y Word)** | `src/services/equiposService.js` (`VITE_N8N_WEBHOOK_ANALISIS_PRE`) y `src/services/n8nService.js` (`VITE_N8N_GENERATE_DOC_URL`) | Análisis visual con GPT-4o-mini (`nombre`, `descripcion`, `riesgos`, `matriz`) y generación del reporte consolidado en Word (`.doc`). |
+| **Alertas centralizadas** | `src/constants/alertas.js` + `src/components/NotificationToast.jsx` | Catálogo único de mensajes por módulo (`comunes`, `clientes`, `analisis`, `equipos`) y toast portalizado en pantalla. |
 
 ---
 
-## 2. Contrato con el Webhook de n8n
+## 2. Flujo real de punta a punta
 
-La arquitectura divide el trabajo en **3 Webhooks independientes** (además del flujo manual "Guardar borrador" que omite n8n). **Nunca se envían binarios ni Base64 a los webhooks de análisis (Fases 1 y 2)**; únicamente viajan URLs públicas o texto.
-
-### A. Webhook 1 — Pre-análisis Visual (Fase 1: `src/services/equiposService.js`)
-- **Variable de entorno:** `VITE_N8N_WEBHOOK_ANALISIS_PRE` (ej. `https://n8n.asconsultoriaintegral.com/webhook/analisis-ia-pre`)
-- **Método:** `POST` (`Content-Type: application/json`)
-- **JSON exacto que envía React:**
-  ```json
-  {
-    "imagenes": [
-      "https://<project>.supabase.co/storage/v1/object/public/equipos-fotos/<userId>/equipos/<archivo_1>.jpg",
-      "https://<project>.supabase.co/storage/v1/object/public/equipos-fotos/<userId>/equipos/<archivo_2>.jpg"
-    ],
-    "datos_usuario": {
-      "nombre": "Texto preliminar opcional escrito por el usuario o cadena vacía \"\"",
-      "descripcion": "Descripción preliminar opcional escrita por el usuario o cadena vacía \"\""
-    }
-  }
-  ```
-- **JSON exacto que devuelve n8n** (puede devolver el objeto directo o un arreglo `[{ ... }]` cuyo primer elemento toma React):
-  ```json
-  {
-    "nombre": "Nombre técnico y preciso del equipo",
-    "descripcion": "Descripción técnica detallada enfocada en funcionamiento, partes móviles y energía"
-  }
-  ```
-- **¿Quién guarda en PostgreSQL/Supabase?**
-  - **React persiste la respuesta.** El webhook de n8n actúa de forma *stateless* (solo procesa visión con IA y responde `{ nombre, descripcion }`). Al recibir `response.ok` con `nombre` y `descripcion` no vacíos, **React** realiza los `INSERT` en las tablas `equipos` y `equipos_imagenes` de Supabase.
-  - En el flujo alterno **"Guardar borrador (Sin IA)"**, React no llama a n8n: sube las fotos al bucket y guarda directamente en `equipos` y `equipos_imagenes` el `nombre` y `descripcion` escritos por el usuario.
-
-### B. Webhook 2 — Análisis Profundo NOM-004 en Cola Secuencial 1x1 (Fase 2: `src/services/n8nService.js`)
-- **Variable de entorno:** `VITE_N8N_DEEP_ANALYSIS_URL`
-- **JSON exacto que envía React (1 equipo a la vez, solo texto, sin imágenes ni exposición):**
-  ```json
-  {
-    "user_id": "<uuid_usuario>",
-    "equipo_id": "<uuid_equipo>",
-    "equipo": "<nombre_equipo>",
-    "identificacion": "<identificacion_opcional_o_vacio>",
-    "departamento": "<area_opcional_o_vacio>",
-    "descripcion": "<descripcion_equipo>",
-    "tipo_analisis": "profundo"
-  }
-  ```
-- **JSON que devuelve n8n:**
-  ```json
-  {
-    "riesgos": {
-      "a1": { "presente": true, "observacion": "..." },
-      "a2": { "presente": false, "observacion": "..." }
-    },
-    "matriz": [
-      {
-        "riesgo": "...",
-        "tipo_daño": "...",
-        "gravedad": 3,
-        "probabilidad": 4,
-        "valor": 12,
-        "nivel": "Moderado"
-      }
-    ]
-  }
-  ```
-- **Persistencia:** **React** recibe `{ riesgos, matriz }` e inmediatamente inserta en la tabla `analisis_equipos` (`analysis: { riesgos, matriz }`).
-
-### C. Webhook 3 — Generación de Reporte Word (Fase 3: `src/services/n8nService.js`)
-- **Variable de entorno:** `VITE_N8N_GENERATE_DOC_URL`
-- **Interacción:** React envía los datos del cliente y el arreglo de equipos completados (convirtiendo las URLs de imágenes a Base64 en el navegador únicamente en este paso final de exportación) y recibe un `Blob` binario `.doc`.
+### Paso 1 · Clientes y Estudios (`src/pages/Formulario.jsx` + `src/components/clientes/`)
+1. Al iniciar sesión, `Formulario.jsx` consulta `clientes` filtrado por `userId` (de `useAuth()`) junto con sus relaciones `evaluaciones_norma04(*, equipos(id, llenado, analisado, aprobado))` en una sola petición.
+2. El progreso de cada estudio en `TarjetaCliente.jsx` se calcula dinámicamente a partir de los booleanos de sus `equipos`:
+   - `Sin equipos` → `0` registros.
+   - `En borrador (N)` → equipos sin analizar.
+   - `X/Y analizados` → análisis parcial.
+   - `Completado` → todos con `aprobado = true`.
+3. Al crear o editar un cliente (`FormularioCliente.jsx`), la vista previa del logotipo usa `URL.createObjectURL` (revocado en `useEffect`). Al guardar en Supabase, si se reemplaza o elimina el logotipo, `eliminarLogoStorage` borra el archivo previo del bucket `equipos-fotos` (`{userId}/logos/...`).
+4. La creación de estudios usa `ModalNuevoEstudio.jsx` e inserta en `evaluaciones_norma04` actualizando el estado local en memoria sin recargar todo el dashboard.
+5. Al entrar a un estudio (`entrarAEstudio`), se guarda `proyecto_activo` (`user_id`, `cliente_id`, `evaluacion_id`, `titulo_proyecto`, `razon_social`) y el puente de datos de empresa en `localStorage`, y se navega a `/analisis-datos`.
 
 ---
 
-## 3. Esquema de Base de Datos (Supabase)
+### Paso 2 · Captura individual o importación desde Google Drive (`src/pages/Analisisdatos.jsx`)
 
-Fuente única de verdad: `src/services/sqlspb.txt` (Esquema normalizado en 3FN implementado en Supabase).
+Existen **dos vías** para registrar equipos en el estudio activo (`fk_evaluacion`):
 
-### Tablas principales
+#### Vía A · Registro 1×1 con IA (`registrarConIA`)
+1. El usuario carga **1 o 2 fotografías** (vista del equipo y/o placa).
+2. En el navegador, `src/utils/imageCompressor.js` (`browser-image-compression`) las comprime a `≤ 500 KB`, máx. `1280 px` y formato `image/jpeg`.
+3. `subirImagenes` las sube a Supabase Storage bajo `{userId}/equipos/{timestamp}_{uuid8}.jpg` (con rollback automático si falla un paso posterior).
+4. React envía las URLs públicas y `{ nombre, descripcion }` opcionales al webhook **`VITE_N8N_WEBHOOK_ANALISIS_PRE`** (`analizarConIA`, timeout 120 s).
+5. n8n devuelve en una sola respuesta `{ nombre, descripcion, riesgos, matriz }`, y React persiste directamente en:
+   - `equipos` (`llenado: true`, `analisado: true`, `aprobado: false`)
+   - `equipos_imagenes` (`origen: 'supabase'`)
+   - `analisis_equipos` (`analysis: { riesgos, matriz }`)
+   El equipo queda listo en **Completados**.
 
-1. **`clientes`** (Datos empresariales por usuario):
-   - `id` (`UUID`, PK)
-   - `user_id` (`UUID`, `NOT NULL` — dueño para RLS)
-   - `logo_url` (`TEXT`)
-   - `razon_social` (`TEXT`, `NOT NULL`)
-   - `domicilio` (`TEXT`, `NOT NULL`)
-   - `rfc` (`VARCHAR(20)`, `NOT NULL`, `UNIQUE`)
-   - `rama_industrial` (`TEXT`, `NOT NULL`)
-   - `num_trabajadores` (`INTEGER`, `NOT NULL`)
-   - `turnos_horarios` (`TEXT`, `NOT NULL`)
-   - `elaborado_por` (`TEXT`)
-   - `especialista_ing` (`TEXT`, `NOT NULL`)
-   - `registro_stps` (`VARCHAR(50)`, `NOT NULL`)
-   - `created_at`, `updated_at` (`TIMESTAMPTZ`)
-
-2. **`evaluaciones_norma04`** (Estudios / Proyectos NOM-004 de un cliente):
-   - `id` (`UUID`, PK) — se guarda en `localStorage.proyecto_activo.evaluacion_id` al seleccionar un estudio y se usa como `fk_evaluacion`.
-   - `fk_cliente` (`UUID`, `NOT NULL`, FK $\rightarrow$ `clientes.id ON DELETE RESTRICT`)
-   - `titulo_proyecto` (`TEXT`, `NOT NULL`)
-   - `estado` (`VARCHAR(30)`, `CHECK ('En Borrador', 'Analizando', 'Completado')`, default `'En Borrador'`)
-   - `estudio_json` (`JSONB`)
-   - `fecha_creacion` (`TIMESTAMPTZ`)
-
-3. **`equipos`** (Registro preliminar del equipo — `nombre` y `descripción`):
-   - `id` (`UUID`, PK)
-   - `fk_evaluacion` (`UUID`, `NOT NULL`, FK $\rightarrow$ `evaluaciones_norma04.id ON DELETE CASCADE`)
-   - `nombre_equipo` (`TEXT`) — almacena el `nombre` devuelto por la IA o capturado en borrador manual.
-   - `descripcion_equipo` (`TEXT`) — almacena la `descripcion` técnica devuelta por la IA o capturada manualmente.
-   - `identificador_imagen` (`VARCHAR(255)`, `NOT NULL`) — almacena el `nombre_archivo` de la primera imagen (`imagenes[0].nombre_archivo`).
-   - `fecha_insercion` (`TIMESTAMPTZ`, default `NOW()`)
-
-4. **`equipos_imagenes`** (URLs públicas y referencia en Storage de las fotos de cada equipo):
-   - `id` (`UUID`, PK)
-   - `fk_equipo` (`UUID`, `NOT NULL`, FK $\rightarrow$ `equipos.id ON DELETE CASCADE`)
-   - `nombre_archivo` (`TEXT`, `NOT NULL`) — nombre generado del archivo (ej. `1731948000000_a1b2c3d4.jpg`).
-   - `url_publica` (`TEXT`, `NOT NULL`) — URL pública completa de Supabase Storage.
-   - `file_id` (`TEXT`) — ruta interna dentro del bucket `equipos-fotos` (`{userId}/equipos/{nombre_archivo}`), usada para eliminar el archivo del bucket cuando se borra el equipo o en un rollback.
-   - `created_at` (`TIMESTAMPTZ`)
-
-5. **`analisis_equipos`** (Resultado del análisis profundo NOM-004 — Fase 2):
-   - `id` (`UUID`, PK)
-   - `fk_equipo` (`UUID`, `NOT NULL`, FK $\rightarrow$ `equipos.id ON DELETE CASCADE`)
-   - `analysis` (`JSONB`, `NOT NULL`) — guarda `{ "riesgos": { ... }, "matriz": [ ... ] }`.
-   - `created_at` (`TIMESTAMPTZ`)
-   - *Regla de estado en UI:* Un equipo se considera en estado **`borrador`** si no tiene filas en `analisis_equipos`, y **`completado`** si tiene al menos una fila en `analisis_equipos`.
-
-6. **`historial_sincronizaciones` y `archivos_sincronizacion`** (Control de lotes/Drive en n8n):
-   - `historial_sincronizaciones`: `id`, `fk_evaluacion`, `nombre_lote`, `estado` (`'iniciado' | 'procesando' | 'completado' | 'error'`), `total_archivos`, `archivos_procesados`, `detalles_error`, timestamps.
-   - `archivos_sincronizacion`: `id`, `fk_sincronizacion`, `nombre_archivo`, `estado` (`'pendiente' | 'procesando' | 'completado' | 'error'`), `fk_imagen` (FK $\rightarrow$ `equipos_imagenes.id`), `detalles_error`, timestamps.
-
-### Almacenamiento de las partes de referencia opcionales (`Identificación` y `Área`)
-- Se descartó por completo la sección "Condiciones de Operación / Exposición" (`operadores`, `dias`, `horas`).
-- Como la tabla `equipos` en `sqlspb.txt` no incluye columnas dedicadas para `identificacion` (Tag / No. de inventario) ni `departamento` (Área), actualmente `equiposService.js` y `dbService.js` persisten ambos campos opcionales en `localStorage` bajo la llave `asci_equipos_meta_v1` indexada por `equipo.id` (`{ [equipoId]: { identificacion, departamento } }`), inyectándolos al adaptar los equipos en `MisEquipos.jsx` y enviándolos en los payloads de los Webhooks 2 y 3.
+#### Vía B · Importación masiva desde Google Drive (`escanearCarpetaDrive`)
+1. El usuario pega la URL o ID de una carpeta de Google Drive.
+2. React llama a la API del VPS: `POST ${VITE_DRIVE_API_URL}/api/evaluacion/:id/escanear` con `Authorization: Bearer ...` y `{ url }`.
+3. La API escanea la carpeta, agrupa automáticamente las imágenes por nombre de equipo, detecta sufijos de placa (`_placa`) y crea en Supabase los grupos en borrador (`equipos` con `analisado: false`) e `equipos_imagenes` con `origen: 'drive'` y `file_id` (sin subir todavía los archivos a Supabase Storage).
+4. Al terminar el escaneo, React redirige a `/mis-equipos`.
 
 ---
 
-## 4. Reglas de negocio de las imágenes
+### Paso 3 · Organización, edición y análisis de borradores (`src/pages/MisEquipos.jsx` + `src/components/mis-equipos/`)
+1. **Carga rápida con skeletons y progreso:**
+   - Apenas responde `dbService.obtenerPorEvaluacion(fkEvaluacion)`, se muestran las tarjetas en **Grupos en borrador** y **Completados** (con `TarjetaGrupoBorradorSkeleton` mientras llega Supabase).
+   - El panel izquierdo `PanelImagenesDrive.jsx` deduplica el lote por `claveUnicaImagen` (`file_id` de Drive con prioridad sobre `id` de fila) para no mostrar imágenes repetidas en ese estudio.
+   - Las miniaturas de Drive pendientes (`origen: 'drive'`) muestran un skeleton individual y se descargan en paralelo (concurrencia `4`) desde `GET ${VITE_DRIVE_API_URL}/api/images/:id` con `Bearer` token, cacheándose en RAM (`cacheBlobsDrive`) y apareciendo progresivamente conforme llegan.
+2. **Organización visual:**
+   - Drag & Drop de imágenes entre la bandeja izquierda y las 2 ranuras de cada grupo (`TarjetaGrupoBorrador.jsx`), con auto-scroll suave cerca de los bordes superior/inferior de la ventana.
+   - Creación de grupos vacíos al inicio de la lista (`+`), edición de ficha y matriz NOM-004 en `BarraLateralDeslizable.jsx`, visor ampliado (`VisorImagenAmpliada.jsx`) y confirmación de borrado con `ModalConfirmarEliminacion.jsx`.
+3. **Análisis 1×1 o en cola secuencial (`procesarUnEquipoProfundo`):**
+   - `asegurarImagenesEnSupabaseStorage`: si las imágenes del grupo aún son de Drive sin `url_publica` en Storage, las descarga desde el VPS, las comprime a `≤ 500 KB`, las sube a `equipos-fotos` y actualiza `equipos_imagenes.url_publica`.
+   - `elegirImagenUnicaParaIA`: selecciona **1 sola imagen** por grupo (priorizando `placa: true`) para optimizar tokens y la envía a `analizarConIA` (`VITE_N8N_WEBHOOK_ANALISIS_PRE`).
+   - Guarda `nombre_equipo`, `descripcion_equipo`, `folio`, `area`, marca `llenado = true`, `analisado = true` e inserta en `analisis_equipos`. El grupo pasa automáticamente a **Completados**.
 
-1. **Cantidad de fotos por equipo:**
-   - **Mínimo:** `1` fotografía (`MIN_IMAGENES = 1`).
-   - **Máximo:** `2` fotografías por equipo (`MAX_IMAGENES = 2`).
-   - En la captura manual 1x1 (`Analisisdatos.jsx`), la primera ranura corresponde a **"Vista general"** (requerida) y la segunda a **"Detalle"** (opcional, típicamente detalle o placa de datos). Si el usuario selecciona más archivos de los permitidos, React recorta el arreglo al espacio disponible (`MAX_IMAGENES - imagenesCargadas.length`).
+---
 
-2. **Agrupación por nombre e identificación de la foto de placa / detalle (Importación masiva por Drive con Regex):**
-   - Las imágenes de un lote de Google Drive vienen nombradas con el nombre del equipo más sufijos de secuencia, vista o placa (ej. `Torno CNC Haas (1).jpg`, `Torno CNC Haas_placa.jpg`, `Prensa_Hidraulica_20T - vista lateral.png`).
-   - **Limpieza y agrupación por Regex:**
-     - Se elimina la extensión (`/\.[a-z0-9]{3,4}$/i`).
-     - Se limpian los sufijos de numeración, copia o tipo de toma al final del nombre mediante la expresión regular:
-       ```js
-       const SUFFIX_CLEANER_REGEX = /(?:[\s_-]*(?:\(\d+\)|\[\d+\]|copia|copy|(?:foto|img|imagen|vista|lado|parte|frontal|lateral|trasera|placa)[\s_-]*\d*|[\s_-]+\d{1,3}))+$/i;
-       ```
-     - La foto de la **placa de datos** se identifica por el sufijo `_placa` (o `placa` precedido de espacio, guion o guion bajo al final del nombre antes de la extensión, ej. `/[\s_-]+placa[\s_-]*\d*$/i`) y se agrupa junto con la foto de vista general bajo la misma clave canónica del equipo (capping estricto de **1 a 2 fotos por equipo**, priorizando la vista general como imagen principal y la de `_placa`/detalle como segunda imagen).
+### Paso 4 · Exportación a Word (`.doc`) (`src/services/n8nService.js` → `generarDocumentoWord`)
+1. Para todos los equipos en **Completados**, React convierte las URLs de evidencia fotográfica y el logotipo del cliente a Base64 en el navegador (`urlToBase64Navegador`).
+2. Envía el payload consolidado (datos empresariales + arreglo `equipos`) al webhook **`VITE_N8N_GENERATE_DOC_URL`**, que responde con el binario `.doc` (`Programa_Seguridad_Maquinaria_NOM004.doc`).
+3. Tras descargar el archivo, React ejecuta `dbService.marcarAprobados(ids)` para marcar `aprobado = true` en `equipos`.
 
-3. **Manejo de fotos sin grupo (individuales) y partes de referencia:**
-   - **Foto sin par / sin grupo:** Si tras normalizar los nombres una imagen no tiene segunda foto coincidente (grupo de 1 sola imagen), es completamente válida porque cumple `MIN_IMAGENES = 1`; se crea su borrador de equipo con esa única imagen y su `identificador_imagen` apunta a ese archivo.
-   - **Excedentes (> 2 fotos con el mismo nombre base):** Se toman únicamente hasta `MAX_IMAGENES = 2` fotos por equipo para proteger la cuota de Supabase Storage y los tokens de visión.
-   - **Degradación elegante y campos de referencia:** Si en un lote el webhook de IA falla para un equipo o aún no se completa la descripción, el nombre limpio extraído por Regex sirve como `nombre_equipo` preliminar. Los campos de referencia (**Identificación** y **Área**) son 100% opcionales tanto en la captura 1x1 como en la revisión de `Mis Equipos` y nunca bloquean ni el pre-análisis con IA, ni el guardado de borrador, ni el análisis profundo NOM-004.
+---
+
+## 3. Contratos con Webhooks n8n (documentados en `docs/`)
+
+- **`docs/Webhook.txt` → Pre-análisis y Estudio NOM-004 (`VITE_N8N_WEBHOOK_ANALISIS_PRE`):**
+  - **Entrada (`POST` JSON):** `{ "imagenes": ["https://.../equipos-fotos/..."], "datos_usuario": { "nombre": "...", "descripcion": "..." } }`
+  - **Salida JSON:** `{ "nombre": "...", "descripcion": "...", "riesgos": { "a1": { "presente": true, "observacion": "..." }, ... "c2": { ... } }, "matriz": [{ "riesgo": "a1", "tipo_daño": "...", "gravedad": 4, "probabilidad": 2, "valor": 8, "nivel": "Apreciable" }] }`
+  - **Persistencia:** n8n es *stateless*; React recibe el JSON y guarda en `equipos`, `equipos_imagenes` y `analisis_equipos`.
+
+- **`docs/AnalisisIApre.txt` → Generador de Documento Word (`VITE_N8N_GENERATE_DOC_URL`):**
+  - *(Nota: el archivo conserva el nombre `AnalisisIApre.txt`, pero su contenido exportado de n8n corresponde al generador de `Norma004.doc`.)*
+  - **Entrada (`POST` JSON):** datos generales del centro de trabajo (`empresa`, `direccion`, `rfc`, `actividad`, `total_trabajadores`, `horarios`, `especialista`, `registro_stps`, `logo`) y arreglo `equipos` con `imagenes_base64`, `riesgos` (`a1`–`c2`) y `matriz`.
+  - **Salida:** archivo binario `application/msword` (`Norma004.doc`).
+
+---
+
+## 4. Esquema actual de Base de Datos (Supabase)
+
+Referencia DDL completa: `docs/nom_004.txt` (esquema `public`, PKs `SERIAL / INTEGER` salvo `user_id` que es `UUID`).
+
+1. **`clientes`**: datos del centro de trabajo (`id`, `user_id`, `logo_url`, `razon_social`, `domicilio`, `rfc` `UNIQUE`, `rama_industrial`, `num_trabajadores`, `turnos_horarios`, `elaborado_por`, `especialista_ing`, `registro_stps`, `created_at`, `updated_at`).
+2. **`evaluaciones_norma04`**: estudios por cliente (`id`, `fk_cliente`, `titulo_proyecto`, `fecha_creacion`). El avance se deriva de `equipos`.
+3. **`equipos`**: grupos/equipos por estudio (`id`, `fk_evaluacion`, `nombre_equipo`, `nombre_ref`, `descripcion_equipo`, `folio`, `area`, `llenado`, `analisado`, `aprobado`, `fecha_insercion`).
+   - *Compatibilidad local:* `equiposService.js` mantiene también `asci_equipos_meta_v1` en `localStorage` como respaldo secundario de `identificacion` (`folio`) y `departamento` (`area`).
+4. **`equipos_imagenes`**: fotografías asociadas (`id`, `fk_equipo`, `nombre_archivo`, `url_publica`, `file_id`, `placa`, `es_alternativa`, `origen` `ENUM('drive','supabase')`, `created_at`).
+5. **`analisis_equipos`**: evaluación NOM-004 (`id`, `fk_equipo`, `analysis` `JSONB` con `{ riesgos, matriz }`, `created_at`).
+6. **`historial_sincronizaciones` y `archivos_sincronizacion`**: bitácora de escaneos y lotes procesados desde Google Drive.

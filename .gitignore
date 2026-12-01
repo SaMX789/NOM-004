@@ -12,7 +12,8 @@ dist
 dist-ssr
 *.local
 
-.txt
+*.txt
+docs/
 
 .md
 .sql

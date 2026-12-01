@@ -1,11 +1,11 @@
 import { useState, useEffect, useRef } from 'react';
 import { Link } from 'react-router-dom';
 
-// 1. Importación de imágenes de fondo desde src/img/
-import heroBg from '../img/bg-hero.jpg';
-import jerarquiaBg from '../img/bg-jerarquia.jpg';
-import responsabilidadesBg from '../img/bg-responsabilidades.jpg'; 
-import ctaBg from '../img/bg-cta.jpg'; 
+// 1. Rutas de imágenes de fondo desde public/
+const heroBg = '/bg-hero.jpg';
+const jerarquiaBg = '/bg-jerarquia.jpg';
+const responsabilidadesBg = '/bg-responsabilidades.jpg';
+const ctaBg = '/bg-cta.jpg';
 
 // --- COMPONENTE ENVOLVENTE PARA ANIMACIÓN AL HACER SCROLL ---
 function AnimatedSection({ children, className = "", delay = 0 }) {
