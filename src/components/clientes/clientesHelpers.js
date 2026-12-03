@@ -9,7 +9,7 @@ export const BUCKET_LOGOS = 'equipos-fotos';
 export const MAX_LOGO_BYTES = 2 * 1024 * 1024;
 
 export const SELECT_CLIENTES =
-  '*, evaluaciones_norma04(*, equipos(id, llenado, analisado, aprobado))';
+  '*, evaluaciones_norma04(*, equipos(id, nombre_ref, llenado, analisado, aprobado))';
 
 export const FORM_VACIO = {
   razon_social: '',
@@ -179,7 +179,7 @@ export const iniciales = (nombre = '') =>
  * (evaluaciones_norma04 ya no almacena columna `estado`).
  */
 export const obtenerEstadoEstudio = (estudio) => {
-  const equipos = estudio?.equipos ?? [];
+  const equipos = (estudio?.equipos ?? []).filter((e) => e.nombre_ref !== '__DRIVE_POOL__');
   const total = equipos.length;
 
   if (total === 0) {

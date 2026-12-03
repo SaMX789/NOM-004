@@ -54,7 +54,7 @@ export const ALERTAS = {
       `Proceso finalizado: ${exitosos} completado(s) y ${fallidos} con observaciones.`,
     colaCompletada: (exitosos) => `¡Análisis completado para ${exitosos} equipo(s)!`,
     sinCompletadosParaWord: 'No hay equipos con análisis completo para generar el reporte.',
-    procesandoWord: 'Procesando imágenes para el documento...',
+    procesandoWord: 'Generando reporte Word en el servidor...',
     wordGenerado: 'Documento Word generado y equipos marcados como aprobados',
     wordError: (detalle) => `Error al generar el archivo: ${detalle}`
   }

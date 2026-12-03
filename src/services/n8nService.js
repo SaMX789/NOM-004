@@ -147,9 +147,9 @@ export async function analizarEquipoProfundo(datosEquipo) {
 
 /**
  * WEBHOOK 3 · FASE 3: Generación de Documento Word.
- * Envía el arreglo completo de equipos con status 'completado' y los datos de la empresa.
+ * Envía `{ evaluacion_id, user_id }` para que n8n consulte Supabase, descargue las imágenes y devuelva el `.doc`.
  */
-export async function generarDocumentoWord(payloadCompleto) {
+export async function generarDocumentoWord(payloadLigero) {
   if (!GENERATE_DOC_URL) {
     throw crearErrorWebhook(
       'No está configurada la URL VITE_N8N_GENERATE_DOC_URL en el archivo .env.',
@@ -165,7 +165,7 @@ export async function generarDocumentoWord(payloadCompleto) {
         'Content-Type': 'application/json',
         ...(WEBHOOK_SECRET ? { 'X-Webhook-Secret': WEBHOOK_SECRET } : {})
       },
-      body: JSON.stringify(payloadCompleto)
+      body: JSON.stringify(payloadLigero)
     });
   } catch (error) {
     console.error('Error de red/SSL al solicitar documento Word a n8n:', error);

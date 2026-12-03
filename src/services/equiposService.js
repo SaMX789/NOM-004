@@ -220,6 +220,7 @@ export const obtenerImagenDesdeApiDrive = async (imagenDbId, fileId = null) => {
   if (cacheKeyId && cacheBlobsDrive.has(cacheKeyId)) {
     return cacheBlobsDrive.get(cacheKeyId);
   }
+  if (!imagenDbId) return null;
 
   const res = await fetch(`${DRIVE_API_URL}/api/images/${imagenDbId}`, {
     headers: headersApiDrive()
@@ -231,17 +232,65 @@ export const obtenerImagenDesdeApiDrive = async (imagenDbId, fileId = null) => {
 
   const blob = await res.blob();
   const objectUrl = URL.createObjectURL(blob);
-  const entry = { blob, objectUrl, fileId };
+  const entry = { blob, objectUrl, fileId, dbId: imagenDbId };
   if (cacheKeyId) cacheBlobsDrive.set(cacheKeyId, entry);
   if (cacheKeyFile) cacheBlobsDrive.set(cacheKeyFile, entry);
   return entry;
 };
 
 /**
+ * Libera de la RAM (y revoca su `blob:` URL) una imagen de Drive una vez que ya fue subida a Supabase Storage.
+ */
+export const liberarImagenDeCacheDrive = (imagenDbId, fileId = null) => {
+  const keysToCheck = [
+    imagenDbId ? `id:${imagenDbId}` : null,
+    fileId ? `file:${fileId}` : null
+  ].filter(Boolean);
+
+  const entradas = new Set();
+  keysToCheck.forEach((k) => {
+    const entry = cacheBlobsDrive.get(k);
+    if (entry) entradas.add(entry);
+  });
+
+  if (entradas.size === 0) return;
+
+  for (const [key, entry] of cacheBlobsDrive.entries()) {
+    if (entradas.has(entry)) {
+      cacheBlobsDrive.delete(key);
+    }
+  }
+
+  entradas.forEach((entry) => {
+    if (entry?.objectUrl) {
+      URL.revokeObjectURL(entry.objectUrl);
+    }
+  });
+};
+
+/**
+ * Libera todas las miniaturas `blob:` de Drive almacenadas en RAM (por ejemplo al salir de MisEquipos).
+ */
+export const limpiarCacheBlobsDrive = () => {
+  const vistas = new Set();
+  for (const entry of cacheBlobsDrive.values()) {
+    if (entry?.objectUrl && !vistas.has(entry.objectUrl)) {
+      vistas.add(entry.objectUrl);
+      URL.revokeObjectURL(entry.objectUrl);
+    }
+  }
+  cacheBlobsDrive.clear();
+};
+
+/**
  * Garantiza que todas las imágenes de un grupo de Drive estén optimizadas (≤ 500 KB)
  * y subidas a Supabase Storage antes de mandar la elegida a n8n y al generador de Word.
  */
-export const asegurarImagenesEnSupabaseStorage = async (imagenesDetalle = [], userId) => {
+export const asegurarImagenesEnSupabaseStorage = async (
+  imagenesDetalle = [],
+  userId,
+  fkEquipo = null
+) => {
   if (!userId) throw new Error('Tu sesión no es válida. Vuelve a iniciar sesión.');
 
   const clasificadas = clasificarImagenesDeGrupo(imagenesDetalle);
@@ -275,20 +324,44 @@ export const asegurarImagenesEnSupabaseStorage = async (imagenesDetalle = [], us
     const comprimido = await comprimirImagen(archivoCrudo);
     const [subida] = await subirImagenes([comprimido], userId);
 
-    // Actualizar la fila existente en `equipos_imagenes` con la nueva `url_publica` de Supabase Storage
-    if (idEnTabla && typeof idEnTabla === 'number') {
-      await supabase
+    // Actualizar la fila existente en `equipos_imagenes` (o insertarla si faltaba en BD)
+    let idPersistido = typeof idEnTabla === 'number' ? idEnTabla : null;
+    if (idPersistido) {
+      const { data: actualizadas } = await supabase
         .from('equipos_imagenes')
         .update({
+          ...(typeof fkEquipo === 'number' ? { fk_equipo: fkEquipo } : {}),
           url_publica: subida.url_publica,
           placa: Boolean(img.placa),
           es_alternativa: Boolean(img.es_alternativa)
         })
-        .eq('id', idEnTabla);
+        .eq('id', idPersistido)
+        .select('id');
+      if (!actualizadas || actualizadas.length === 0) {
+        idPersistido = null;
+      }
+    }
+
+    if (!idPersistido && typeof fkEquipo === 'number') {
+      const { data: insertada } = await supabase
+        .from('equipos_imagenes')
+        .insert({
+          fk_equipo: fkEquipo,
+          nombre_archivo: img.nombre || img.nombre_archivo || subida.nombre_archivo,
+          url_publica: subida.url_publica,
+          file_id: img.file_id || subida.path,
+          placa: Boolean(img.placa),
+          es_alternativa: Boolean(img.es_alternativa),
+          origen: 'supabase'
+        })
+        .select('id')
+        .single();
+      if (insertada?.id) idPersistido = insertada.id;
     }
 
     resultado.push({
       ...img,
+      ...(idPersistido ? { id: idPersistido, db_id: idPersistido } : {}),
       url: subida.url_publica,
       url_publica: subida.url_publica
     });

@@ -68,6 +68,9 @@ export const claveUnicaImagen = (img) => {
   return String(img.id ?? '');
 };
 
+export const coincideImagenDescargada = (item, dbId, fileId) =>
+  (item.db_id || item.id) === dbId || (Boolean(fileId) && item.file_id === fileId);
+
 /**
  * Resuelve la URL visualizable de una imagen si ya está lista (Supabase Storage, blob o data URI).
  * Si es de Drive y aún no se descarga su blob con token, devuelve `''` para mostrar skeleton.
@@ -86,29 +89,6 @@ export const resolverSrcImagen = (imgObj) => {
     return '';
   }
   return urlActual;
-};
-
-/**
- * Convierte una imagen de Supabase Storage a Base64 en el navegador para incrustarla en el Word.
- */
-export const urlToBase64Navegador = async (url) => {
-  if (!url) return null;
-  if (typeof url === 'string' && url.startsWith('data:image')) return url;
-
-  try {
-    const cleanUrl = String(url).replace(/[\r\n\t\s]/g, '').trim();
-    const res = await fetch(cleanUrl);
-    const blob = await res.blob();
-    return new Promise((resolve) => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(reader.result);
-      reader.onerror = () => resolve(cleanUrl);
-      reader.readAsDataURL(blob);
-    });
-  } catch (e) {
-    console.error('Error convirtiendo imagen en el navegador:', e);
-    return url;
-  }
 };
 
 export const getNivelBadgeClass = (valor) => {

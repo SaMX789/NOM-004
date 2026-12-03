@@ -20,6 +20,9 @@ export const EQUIPO_STATUS = {
   COMPLETADO: 'completado'
 };
 
+export const DRIVE_POOL_REF = '__DRIVE_POOL__';
+export const esGrupoBandejaDrive = (eq) => eq?.nombre_ref === DRIVE_POOL_REF;
+
 const SELECT_EQUIPO = '*, equipos_imagenes(*), analisis_equipos(*)';
 
 const aError = (error, accion) => {
@@ -66,6 +69,33 @@ const obtenerAdaptado = async (id) => {
   return adaptar(data);
 };
 
+const obtenerOCrearBandejaDrive = async (fkEvaluacion) => {
+  if (!fkEvaluacion) throw new Error('No hay un estudio activo seleccionado.');
+
+  const { data: existente, error: errorBusca } = await supabase
+    .from('equipos')
+    .select('id')
+    .eq('fk_evaluacion', fkEvaluacion)
+    .eq('nombre_ref', DRIVE_POOL_REF)
+    .limit(1);
+  if (errorBusca) throw aError(errorBusca, 'buscar la bandeja de Drive');
+  if (existente && existente.length > 0) return existente[0].id;
+
+  const { data: creada, error: errorCrea } = await supabase
+    .from('equipos')
+    .insert({
+      fk_evaluacion: fkEvaluacion,
+      nombre_ref: DRIVE_POOL_REF,
+      llenado: false,
+      analisado: false,
+      aprobado: false
+    })
+    .select('id')
+    .single();
+  if (errorCrea) throw aError(errorCrea, 'crear la bandeja de Drive');
+  return creada.id;
+};
+
 export const dbService = {
   /** Lista los equipos de una evaluación (estudio), del más antiguo al más reciente. */
   async obtenerPorEvaluacion(fkEvaluacion) {
@@ -101,19 +131,57 @@ export const dbService = {
     return obtenerAdaptado(data.id);
   },
 
-  /** Reasigna una imagen (`equipos_imagenes.id`) a otro grupo (`fk_equipo`) en Supabase. */
-  async moverImagenAGrupo(imagenDbId, nuevoFkEquipo, { placa = false, es_alternativa = false } = {}) {
-    if (!imagenDbId || !nuevoFkEquipo) return;
+  /**
+   * Reasigna una imagen (`equipos_imagenes`) a otro grupo (`fk_equipo`) en Supabase.
+   * Si la fila no existía (ej. fue devuelta con ✕ o su grupo anterior se borró), la inserta
+   * y devuelve el `id` real en `equipos_imagenes`.
+   */
+  async moverImagenAGrupo(img, nuevoFkEquipo, { placa = false, es_alternativa = false } = {}) {
+    if (!img || !nuevoFkEquipo) return null;
 
-    const { error } = await supabase
+    const imagenDbId = typeof img === 'object' ? img.db_id || (typeof img.id === 'number' ? img.id : null) : img;
+
+    if (imagenDbId && typeof imagenDbId === 'number') {
+      const { data: actualizadas, error } = await supabase
+        .from('equipos_imagenes')
+        .update({
+          fk_equipo: nuevoFkEquipo,
+          placa: Boolean(placa),
+          es_alternativa: Boolean(es_alternativa)
+        })
+        .eq('id', imagenDbId)
+        .select('id');
+      if (error) throw aError(error, 'mover la imagen de grupo');
+      if (actualizadas && actualizadas.length > 0) return actualizadas[0].id;
+    }
+
+    if (typeof img !== 'object') return null;
+
+    const { data: insertada, error: errorInsert } = await supabase
       .from('equipos_imagenes')
-      .update({
+      .insert({
         fk_equipo: nuevoFkEquipo,
+        nombre_archivo: img.nombre || img.nombre_archivo || 'imagen.jpg',
+        url_publica: img.url_publica || (String(img.url || '').startsWith('http') ? img.url : null),
+        file_id: img.file_id || null,
         placa: Boolean(placa),
-        es_alternativa: Boolean(es_alternativa)
+        es_alternativa: Boolean(es_alternativa),
+        origen: img.origen === 'supabase' ? 'supabase' : 'drive'
       })
-      .eq('id', imagenDbId);
-    if (error) throw aError(error, 'mover la imagen de grupo');
+      .select('id')
+      .single();
+    if (errorInsert) throw aError(errorInsert, 'registrar la imagen en el grupo');
+    return insertada?.id ?? null;
+  },
+
+  /**
+   * Mueve una imagen devuelta con ✕ al grupo oculto `__DRIVE_POOL__` de la evaluación
+   * para que persista en el Drive Pool aunque se recargue la página.
+   */
+  async devolverImagenABandejaDrive(img, fkEvaluacion) {
+    if (!img || !fkEvaluacion) return null;
+    const bandejaId = await obtenerOCrearBandejaDrive(fkEvaluacion);
+    return this.moverImagenAGrupo(img, bandejaId, { placa: false, es_alternativa: false });
   },
 
   /**
@@ -191,9 +259,32 @@ export const dbService = {
     return obtenerAdaptado(id);
   },
 
-  /** Elimina el equipo (CASCADE borra imágenes y análisis) y sus archivos del bucket. */
+  /** Elimina el equipo (preservando sus fotos de Drive en `__DRIVE_POOL__` si era borrador) y limpia archivos de Storage. */
   async eliminarEquipo(id) {
-    const { data: imagenes } = await supabase.from('equipos_imagenes').select('file_id, origen').eq('fk_equipo', id);
+    const { data: equipoActual } = await supabase
+      .from('equipos')
+      .select('fk_evaluacion, analisado, nombre_ref')
+      .eq('id', id)
+      .single();
+
+    if (equipoActual?.nombre_ref === DRIVE_POOL_REF) return;
+
+    const { data: imagenes } = await supabase
+      .from('equipos_imagenes')
+      .select('id, file_id, origen')
+      .eq('fk_equipo', id);
+
+    // Si era un borrador con fotos de Drive, las movemos a la bandeja oculta para no perderlas al recargar
+    if (equipoActual && !equipoActual.analisado) {
+      const idsDrive = (imagenes ?? []).filter((img) => img.origen === 'drive').map((img) => img.id);
+      if (idsDrive.length > 0) {
+        const bandejaId = await obtenerOCrearBandejaDrive(equipoActual.fk_evaluacion);
+        await supabase
+          .from('equipos_imagenes')
+          .update({ fk_equipo: bandejaId, placa: false, es_alternativa: false })
+          .in('id', idsDrive);
+      }
+    }
 
     const { data: borrados, error } = await supabase.from('equipos').delete().eq('id', id).select('id');
     if (error) throw aError(error, 'eliminar el equipo');
